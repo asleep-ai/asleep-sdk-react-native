@@ -73,7 +73,7 @@ repositories {
 }
 
 dependencies {
-  implementation('ai.asleep:asleepsdk:3.3.2') {
+  implementation('ai.asleep:asleepsdk:3.3.3') {
     exclude group: 'com.android.support'
   }
 
