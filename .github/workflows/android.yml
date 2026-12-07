@@ -99,6 +99,14 @@ jobs:
         with:
           cache-provider: basic
 
+      # Keep the selected SDK and its encryption dependency visible when a
+      # consumer or transitive dependency changes Gradle's version selection.
+      - name: Inspect resolved native SDK dependencies
+        run: |
+          ./gradlew :app:dependencyInsight --configuration debugRuntimeClasspath --dependency ai.asleep:asleepsdk
+          ./gradlew :app:dependencyInsight --configuration debugRuntimeClasspath --dependency androidx.security:security-crypto
+        working-directory: example/android
+
       # gradle.properties enables the New Architecture, so the app's
       # autolinking C++ is built with CMake as well. One ABI is enough to prove
       # compilation; the debug variant skips JS bundling.
