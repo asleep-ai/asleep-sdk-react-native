@@ -29,7 +29,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 
 | react-native-asleep | iOS SDK | Android SDK |
 |---|---|---|
-| Unreleased | 3.3.3 | 3.3.2 |
+| Unreleased | 3.3.3 | 3.3.3 |
 | 2.1.0 | 3.3.3 | 3.3.1 |
 | 2.0.0 | 3.3.2 | 3.3.1 |
 | 1.0.17 – 1.2.0 | 3.2.0 | 3.2.1 |
@@ -37,7 +37,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
-The unreleased Android 3.3.2 update fixes stale-session handling when starting or restoring tracking and retries upload HTTP 408 responses instead of terminating tracking. Keep calling `checkAndRestoreTracking()` before initialization to reconnect to an existing session. iOS stays on the released 3.3.3 SDK.
+The unreleased Android 3.3.3 update restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
 
 1.2.0 already contained the breaking v2 API; 2.0.0 is the semver-correct release of that API.
 
@@ -138,39 +138,50 @@ Android SDK 3.3.2 also declares `ACCESS_NETWORK_STATE` for network-type logging.
 
 ## Quick Start
 
+Await `startTracking()` for native creation (Android `onStart`, iOS `didCreate`). The UI can show tracking while the request is pending. Handle microphone denial, start failures and a 60-second confirmation timeout. A stop requested while starting waits for creation.
+
 The required startup order is:
 
 ```text
-check for an existing Android tracking service
-→ initialize the SDK configuration
+check for surviving tracking
+→ configure when idle or restore a known Android owner
 → check battery optimization
 → request permissions from a user action
-→ start tracking
+→ start tracking only when idle
 ```
 
-Always call `initAsleepConfig()` after `checkAndRestoreTracking()`, including when an Android service session was restored. On iOS, the restoration check is a required cross-platform prerequisite but reports no persistent service.
+This example targets the unreleased bridge. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
 
 ```tsx
 import { useEffect, useRef, useState } from "react";
-import { Button, Text, View } from "react-native";
+import { Button, Platform, Text, View } from "react-native";
 import { AsleepError, useAsleep } from "react-native-asleep";
 
-export function SleepTracker() {
+export function SleepTracker({ userId }: { userId?: string }) {
   const asleep = useAsleep();
   const hasBootstrapped = useRef(false);
   const [isReady, setIsReady] = useState(false);
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
+  const shouldStop =
+    asleep.isTracking || (asleep.error?.category === "recordingDead" && !asleep.didClose);
+
+  const [deferred, setDeferred] = useState(false);
+  const [retry, setRetry] = useState(0);
+
   useEffect(() => {
+    if (deferred && shouldStop) return;
     if (hasBootstrapped.current) return;
     hasBootstrapped.current = true;
 
     async function bootstrap() {
-      await asleep.checkAndRestoreTracking();
-
-      const config = { apiKey: "YOUR_API_KEY" };
-      await asleep.initAsleepConfig(config);
-
+      const { hasActiveSession } = await asleep.checkAndRestoreTracking();
+      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
+        hasBootstrapped.current = false;
+        setDeferred(true);
+        return;
+      }
+      await asleep.initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
       await asleep.checkBatteryOptimization();
       setIsReady(true);
     }
@@ -179,6 +190,10 @@ export function SleepTracker() {
       setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
     });
   }, [
+    deferred,
+    shouldStop,
+    retry,
+    userId,
     asleep.checkAndRestoreTracking,
     asleep.initAsleepConfig,
     asleep.checkBatteryOptimization,
@@ -219,17 +234,24 @@ export function SleepTracker() {
     }
   }
 
-  const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
-
   return (
     <View>
       <Text>Status: {asleep.status}</Text>
       {bootstrapMessage ? <Text>{bootstrapMessage}</Text> : null}
+      {bootstrapMessage && !shouldStop ? (
+        <Button
+          title="Retry setup"
+          onPress={() => {
+            setBootstrapMessage(null);
+            hasBootstrapped.current = false;
+            setRetry((value) => value + 1);
+          }}
+        />
+      ) : null}
       {asleep.error ? <Text>{asleep.error.message}</Text> : null}
       <Button
         title={shouldStop ? "Stop tracking" : "Start tracking"}
-        disabled={!isReady}
+        disabled={!isReady && !shouldStop}
         onPress={shouldStop ? stop : start}
       />
     </View>
@@ -239,7 +261,9 @@ export function SleepTracker() {
 
 Call `requestRequiredPermissions()` from a user-driven interaction. `startTracking()` checks permission but never opens a permission dialog. On Android, return from the battery settings screen and call `checkBatteryOptimization()` again before retrying.
 
-`await initAsleepConfig()` resolves after the native user join completes and rejects when it fails, on both platforms. Await the action rather than `onUserJoined`: the Android restored-service fast path resolves without emitting that event. A second call while one is still in progress rejects with `OPERATION_IN_PROGRESS`, so finish (or fail) one init before starting another, for example when switching users. The native SDKs ignore an init, with no callback, while tracking is starting or stopping or while a previous init is still waiting for its response; on iOS the call then rejects with `INITIALIZATION_FAILED` after 60 seconds (a late SDK answer to it is applied and emits `onUserJoined`/`onUserJoinFailed` only if no newer `initAsleepConfig()` has started; otherwise it is ignored and per-user calls stay blocked until the next successful init), and a new call made while the SDK is still busy with the previous one can time out the same way; on Android it stays pending. Avoid calling `initAsleepConfig()` during a start or stop.
+Persist any newly issued `userId` for the account. Await `initAsleepConfig()` rather than the join event because restoration can resolve without emitting it. If initialization was deferred, run it after close before starting again. A concurrent init rejects with `OPERATION_IN_PROGRESS`.
+
+`stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending start and up to two seconds for a final liveness probe.
 
 The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session.
 
@@ -336,7 +360,7 @@ await asleep.stopTracking({
 });
 ```
 
-`start` must be at least one whole second before `end`, and both must be valid `Date` objects; otherwise the call rejects with `INVALID_ARGUMENT` before any native call. Without options, `stopTracking()` behaves exactly as before. The server may silently ignore a range it does not accept and analyze the full session; the session still closes normally and the app receives no signal that the range was dropped, so verify the result with `getReport()` when the window matters. Keep the range inside the measured session: a range that starts before the native session start was verified on devices to produce a session with no analyzed data (`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`), so derive `start` from a time you know is after tracking began rather than from an earlier app-side timestamp.
+`start` must be at least one whole second before `end`, and both must be valid `Date` objects; otherwise the call rejects with `INVALID_ARGUMENT` before any native call. Without options, the full session is selected. The server may silently ignore a range it does not accept and analyze the full session; the session still closes normally and the app receives no signal that the range was dropped, so verify the result with `getReport()` when the window matters. Keep the range inside the measured session: a range that starts before the native session start was verified on devices to produce a session with no analyzed data (`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`), so derive `start` from a time you know is after tracking began rather than from an earlier app-side timestamp.
 
 ### Reanalysis
 

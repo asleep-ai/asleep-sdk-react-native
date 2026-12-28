@@ -30,6 +30,7 @@ Asleep의 AI 기술로 기기 마이크의 오디오를 분석하는 React Nativ
 
 | react-native-asleep | iOS SDK | Android SDK |
 |---|---|---|
+| 미출시 | 3.3.3 | 3.3.3 |
 | 2.1.0 | 3.3.3 | 3.3.1 |
 | 2.0.0 | 3.3.2 | 3.3.1 |
 | 1.0.17 – 1.2.0 | 3.2.0 | 3.2.1 |
@@ -129,24 +130,25 @@ Android 13 이상에서는 `requestRequiredPermissions()`가 foreground service 
 
 ```text
 checkAndRestoreTracking()
-→ initAsleepConfig()
+→ initAsleepConfig()  // 대기 상태 또는 Android의 소유자 확인 후 복원
 → checkBatteryOptimization()
 → 사용자 동작에서 권한 요청
-→ startTracking()
+→ startTracking()  // 활성 세션이 없을 때만
 ```
 
-복원된 세션이 있어도 `initAsleepConfig()`를 항상 호출합니다. 복원은 네이티브 측정 상태를 다시 연결하고, 초기화는 현재 앱 실행에 API key와 사용자 구성을 적용하는 별도의 단계입니다.
+이 예제는 미출시 브리지를 기준으로 합니다. Android에서 기존 측정에 다시 연결하면 현재 계정과 환경에 저장한 SDK 사용자 ID를 전달하세요. 새로 가입하지 않고 저장된 구성을 복원합니다. ID를 모를 때나 iOS에서 측정이 살아 있을 때는 설정을 미루고 종료 버튼을 유지하세요. 2.1.0에서 Android 재연결 직후 초기화하면 기존 세션이 종료될 수 있습니다.
 
 ```tsx
 import { useEffect, useRef, useState } from "react";
 import { Button, Platform, Text, View } from "react-native";
 import { AsleepError, useAsleep } from "react-native-asleep";
 
-export function SleepTracker() {
+export function SleepTracker({ userId }: { userId?: string }) {
   const hasBootstrapped = useRef(false);
   const {
     status,
     isTracking,
+    didClose,
     error,
     checkAndRestoreTracking,
     initAsleepConfig,
@@ -158,25 +160,39 @@ export function SleepTracker() {
     stopTracking,
   } = useAsleep();
   const [isReady, setIsReady] = useState(false);
+  const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
+
+  const shouldStop =
+    isTracking || (error?.category === "recordingDead" && !didClose);
+
+  const [deferred, setDeferred] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
+    if (deferred && shouldStop) return;
     if (hasBootstrapped.current) return;
     hasBootstrapped.current = true;
 
-    void (async () => {
-      try {
-        await checkAndRestoreTracking();
-
-        const config = { apiKey: "YOUR_API_KEY" };
-        await initAsleepConfig(config);
-
-        await checkBatteryOptimization();
-        setIsReady(true);
-      } catch {
-        // `error`에도 같은 AsleepError가 반영됩니다.
+    async function bootstrap() {
+      const { hasActiveSession } = await checkAndRestoreTracking();
+      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
+        hasBootstrapped.current = false;
+        setDeferred(true);
+        return;
       }
-    })();
+      await initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
+      await checkBatteryOptimization();
+      setIsReady(true);
+    }
+
+    void bootstrap().catch((cause: unknown) => {
+      setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
+    });
   }, [
+    deferred,
+    shouldStop,
+    retry,
+    userId,
     checkAndRestoreTracking,
     initAsleepConfig,
     checkBatteryOptimization,
@@ -217,16 +233,24 @@ export function SleepTracker() {
     }
   };
 
-  const shouldStop =
-    isTracking || error?.category === "recordingDead";
-
   return (
     <View>
       <Text>상태: {status}</Text>
+      {bootstrapMessage ? <Text>{bootstrapMessage}</Text> : null}
+      {bootstrapMessage && !shouldStop ? (
+        <Button
+          title="초기화 다시 시도"
+          onPress={() => {
+            setBootstrapMessage(null);
+            hasBootstrapped.current = false;
+            setRetry((value) => value + 1);
+          }}
+        />
+      ) : null}
       {error ? <Text>{error.message}</Text> : null}
       <Button
         title={shouldStop ? "측정 종료" : "측정 시작"}
-        disabled={!isReady}
+        disabled={!isReady && !shouldStop}
         onPress={shouldStop ? handleStop : handleStart}
       />
     </View>
@@ -234,7 +258,11 @@ export function SleepTracker() {
 }
 ```
 
-두 플랫폼 모두 `await initAsleepConfig()`는 native user join이 끝난 뒤 resolve되고, 실패하면 reject됩니다. Android의 복원된 service 빠른 경로는 `onUserJoined` 없이 resolve되므로 event가 아니라 Promise를 기다리세요. 진행 중인 호출이 있을 때 다시 호출하면 `OPERATION_IN_PROGRESS`로 reject되므로, 사용자를 전환할 때처럼 연속으로 초기화하려면 앞선 호출이 끝난 뒤에 다음 호출을 시작하세요. native SDK는 트래킹이 시작·종료 중이거나 앞선 init이 응답을 기다리는 중이면 init을 콜백 없이 무시합니다. 이때 iOS는 60초 뒤 `INITIALIZATION_FAILED`로 reject됩니다. SDK가 그 호출에 늦게 응답하면, 그 뒤에 새 `initAsleepConfig()`가 시작되지 않았을 때만 반영되고 `onUserJoined`/`onUserJoinFailed`가 전달됩니다. 새 호출이 시작된 뒤라면 무시되며 다음 init이 성공할 때까지 사용자별 기능은 막힌 상태로 남습니다. SDK가 앞선 호출을 처리하는 동안 새로 한 호출도 같은 방식으로 timeout될 수 있습니다. Android는 대기 상태로 남습니다. 시작·종료 중에는 `initAsleepConfig()`를 호출하지 마세요.
+새로 발급된 `userId`는 계정별로 저장하세요. 복원 시에는 가입 이벤트가 없으므로 `initAsleepConfig()`의 Promise를 기다리세요. 초기화를 미뤘다면 측정 종료 후 다음 시작 전에 초기화하세요.
+
+`startTracking()`은 Android의 `onStart` 또는 iOS의 `didCreate`까지 기다립니다. 마이크 권한 거부, 시작 실패, 60초 내 미응답을 처리하세요. 시작 중 종료를 요청하면 먼저 생성 결과를 기다립니다.
+
+`stopTracking()`은 네이티브 종료 이벤트를 기다립니다. 종료 오류가 발생하거나 60초 동안 확인되지 않으면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 네이티브 상태를 다시 확인하세요.
 
 `recordingDead`도 예외입니다. `isTracking`은 `false`지만 native session은 열려 있으므로 새 측정을 시작하기 전에 `stopTracking()`을 호출해야 합니다.
 
@@ -321,7 +349,7 @@ await asleep.stopTracking({
 });
 ```
 
-`start`는 `end`보다 최소 1초(초 단위 기준) 앞서야 하고 둘 다 유효한 `Date`여야 합니다. 그렇지 않으면 native 호출 전에 `INVALID_ARGUMENT`로 reject됩니다. 옵션 없이 호출한 `stopTracking()`의 동작은 기존과 같습니다. 서버가 받아들이지 않는 구간은 별도 통지 없이 무시되고 session 전체가 분석될 수 있습니다. session은 정상 종료되며 앱은 구간이 버려졌다는 신호를 받지 못하므로, 구간이 중요하다면 `getReport()`로 결과를 확인하세요. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`는 분석된 데이터가 없는 session(`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`)을 만든다는 것을 실기기에서 확인했으므로, 추적 시작 이후임이 확실한 시각을 `start`로 쓰세요.
+`start`는 `end`보다 최소 1초(초 단위 기준) 앞서야 하고 둘 다 유효한 `Date`여야 합니다. 그렇지 않으면 native 호출 전에 `INVALID_ARGUMENT`로 reject됩니다. 옵션을 생략하면 전체 세션을 분석합니다. 서버가 받아들이지 않는 구간은 별도 통지 없이 무시되고 session 전체가 분석될 수 있습니다. session은 정상 종료되며 앱은 구간이 버려졌다는 신호를 받지 못하므로, 구간이 중요하다면 `getReport()`로 결과를 확인하세요. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`는 분석된 데이터가 없는 session(`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`)을 만든다는 것을 실기기에서 확인했으므로, 추적 시작 이후임이 확실한 시각을 `start`로 쓰세요.
 
 ### 재분석
 

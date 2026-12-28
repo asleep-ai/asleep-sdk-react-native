@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - "ios/**"
+      - "scripts/TrackingStartGateTests.swift"
       - "*.podspec"
       - "package.json"
       - "example/ios/**"
@@ -27,6 +28,7 @@ on:
     branches: [main]
     paths:
       - "ios/**"
+      - "scripts/TrackingStartGateTests.swift"
       - "*.podspec"
       - "package.json"
       - "example/ios/**"
@@ -77,6 +79,11 @@ jobs:
       # dependency, so consumers hit this (or not) purely via their own RN.
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode_16.4.app
+
+      - name: Check native start settlement
+        run: |
+          swiftc ios/TrackingStartGate.swift scripts/TrackingStartGateTests.swift -o "$RUNNER_TEMP/start-tests"
+          "$RUNNER_TEMP/start-tests"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

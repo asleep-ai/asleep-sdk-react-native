@@ -1,8 +1,12 @@
 import ExpoModulesCore
 import AsleepSDK
 
+private let trackingStart = TrackingStartGate<Promise>()
+
 public class AsleepModule: Module {
-    private var trackingManager: Asleep.SleepTrackingManager?
+    private var trackingManager: Asleep.SleepTrackingManager? {
+        TrackingBridge.shared.manager(for: self)
+    }
     private var reportManager: Asleep.Reports?
     private(set) var config: Asleep.Config?
     private var isLogEnabled = false
@@ -22,6 +26,10 @@ public class AsleepModule: Module {
 
     public func definition() -> ModuleDefinition {
         Name("Asleep")
+
+        OnCreate {
+            TrackingBridge.shared.bind(self)
+        }
 
         Events("onTrackingCreated")
         Events("onTrackingUploaded")
@@ -43,6 +51,9 @@ public class AsleepModule: Module {
         // JS validates that exactly one credential form is present: apiKey, or appId + appSecret,
         // and validates productInfo. A nil productInfo skips product registration.
         Function("setup") { (credentials: SetupCredentialsRecord, baseUrl: String?, callbackUrl: String?, service: String?, enableODA: Bool?, productInfo: ProductInfoRecord?) in
+            guard !trackingStart.isPending, !Asleep.isSleepTrackingAlive() else {
+                throw Exception(name: "INVALID_STATE", description: "Recording is active", code: "INVALID_STATE")
+            }
             // setup() may switch credentials; drop the previous user config until the
             // next userDidJoin so per-user calls never run as the previous user.
             self.config = nil
@@ -81,6 +92,10 @@ public class AsleepModule: Module {
         // when it fails or the SDK never answers, matching Android. A call while
         // another is still unsettled rejects without touching it.
         AsyncFunction("initAsleepConfig") { (apiKey: String?, appId: String?, appSecret: String?, userId: String?, baseUrl: String?, callbackUrl: String?, promise: Promise) in
+            guard !trackingStart.isPending, !Asleep.isSleepTrackingAlive() else {
+                promise.reject("INVALID_STATE", "Cannot join while a recording is active")
+                return
+            }
             let callDelegate = InitCallDelegate(module: self, promise: promise)
             self.initLock.lock()
             if let current = self.currentInit, !current.isSettled {
@@ -92,8 +107,7 @@ public class AsleepModule: Module {
             self.initLock.unlock()
             callDelegate.startTimeout()
             // Drop the previous user's config until a join delivers the new one, so
-            // metadata and report calls never run as the previous user. The tracking
-            // manager is left alone so a running session is not disturbed.
+            // metadata and report calls never run as the previous user.
             self.config = nil
             self.reportManager = nil
             Asleep.setLogger(self)
@@ -121,22 +135,22 @@ public class AsleepModule: Module {
         }
 
         AsyncFunction("isSleepTrackingAlive") { () -> Bool in
-            // iOS doesn't have a persistent foreground service like Android
-            // Always return false to maintain consistent API behavior
-            self.sendEvent("onDebugLog", ["message": "isSleepTrackingAlive: false (iOS)"])
-            return false
+            return Asleep.isSleepTrackingAlive()
         }
 
         AsyncFunction("connectSleepTracking") { () -> Bool in
-            // iOS doesn't need to connect to an existing service
-            // This is a stub method for API consistency with Android
-            self.sendEvent("onDebugLog", ["message": "connectSleepTracking: no-op on iOS"])
-            return false
+            // The process-wide delegate already targets this module.
+            return self.trackingManager != nil && Asleep.isSleepTrackingAlive()
         }
 
-        AsyncFunction("startTracking") { (config: [String: Any]?) -> Void in
+        AsyncFunction("startTracking") { (config: [String: Any]?, promise: Promise) in
             guard let trackingManager = self.trackingManager else {
-                throw NSError(domain: "AsleepModule", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tracking manager not initialized"])
+                promise.reject("UNINITIALIZED_CONFIG", "Tracking manager not initialized")
+                return
+            }
+            guard !Asleep.isSleepTrackingAlive(), let id = trackingStart.begin(promise) else {
+                promise.reject("OPERATION_IN_PROGRESS", "Tracking is already active")
+                return
             }
 
             var additionalOptions: AVAudioSession.CategoryOptions = []
@@ -158,11 +172,24 @@ public class AsleepModule: Module {
                 }
             }
 
+            // didCreate and the timeout run on main. In 3.3.3 a stop during
+            // startup is deferred until creation (TrackingOrchestrator.swift:292).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                let alive = Asleep.isSleepTrackingAlive()
+                guard let call = trackingStart.expire(id, stopRequested: alive) else { return }
+                // A failed create can leave the recorder running without a session.
+                trackingManager.stopTracking()
+                call.reject("START_TRACKING_FAILED", "No start confirmation within 60 seconds")
+            }
             trackingManager.startTracking(additionalAudioSessionOptions: additionalOptions)
         }
 
         // Range bounds are epoch milliseconds; JS validates start < end before calling.
         AsyncFunction("stopTracking") { (analysisStartMs: Double?, analysisEndMs: Double?) -> Void in
+            guard Asleep.isSleepTrackingAlive() else {
+                self.trackingManager?.stopTracking()
+                throw Exception(name: "TRACKING_INACTIVE", description: "No active recording", code: "TRACKING_INACTIVE")
+            }
             guard let trackingManager = self.trackingManager else {
                 throw NSError(domain: "AsleepModule", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tracking manager not initialized"])
             }
@@ -293,7 +320,7 @@ public class AsleepModule: Module {
         }
 
         Function("isTracking") { () -> Bool in
-            return trackingManager?.getTrackingStatus().sessionId != nil
+            return self.trackingManager != nil && Asleep.isSleepTrackingAlive()
         }
 
         AsyncFunction("hasRequiredPermissions") { () -> Bool in
@@ -474,7 +501,7 @@ extension AsleepModule: AsleepConfigDelegate {
     // InitCallDelegate settles a promise.
     fileprivate func applyUserJoin(userId: String, config: Asleep.Config) {
         self.config = config
-        self.trackingManager = Asleep.createSleepTrackingManager(config: config, delegate: self)
+        TrackingBridge.shared.configure(config, for: self)
         self.reportManager = Asleep.createReports(config: config)
         sendEvent("onUserJoined", ["userId": userId])
     }
@@ -560,8 +587,50 @@ final class InitCallDelegate: AsleepConfigDelegate {
     }
 }
 
-extension AsleepModule: AsleepSleepTrackingManagerDelegate {
-    public func didFail(error: Asleep.AsleepError) {
+// The native manager survives JS reloads (Asleep.swift:875, 3.3.3).
+// Route its callbacks to the current runtime without retaining an old module.
+// Keep didCreate() off BaseModule, where Expo also uses it for its own lifecycle.
+private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
+    static let shared = TrackingBridge()
+    private let lock = NSLock()
+    private weak var module: AsleepModule?
+    private var trackingManager: Asleep.SleepTrackingManager?
+
+    func bind(_ module: AsleepModule) {
+        let active = Asleep.isSleepTrackingAlive()
+        lock.lock()
+        defer { lock.unlock() }
+        self.module = module
+        if !active { trackingManager = nil }
+    }
+
+    func configure(_ config: Asleep.Config, for owner: AsleepModule) {
+        let manager = Asleep.createSleepTrackingManager(config: config, delegate: self)
+        lock.lock()
+        defer { lock.unlock() }
+        if module === owner { trackingManager = manager }
+    }
+
+    func manager(for owner: AsleepModule) -> Asleep.SleepTrackingManager? {
+        lock.lock()
+        defer { lock.unlock() }
+        return module === owner ? trackingManager : nil
+    }
+
+    private var currentManager: Asleep.SleepTrackingManager? {
+        lock.lock()
+        defer { lock.unlock() }
+        return trackingManager
+    }
+
+    private func sendEvent(_ name: String, _ body: [String: Any?]) {
+        lock.lock()
+        let target = module
+        lock.unlock()
+        target?.sendEvent(name, body)
+    }
+
+    func didFail(error: Asleep.AsleepError) {
         sendEvent("onDebugLog", ["message": "Tracking failed: \(error)"])
 
         var errorInfo: [String: Any] = ["error": error.localizedDescription]
@@ -603,14 +672,47 @@ extension AsleepModule: AsleepSleepTrackingManagerDelegate {
         errorInfo["sdkCode"] = error.errorCode.code
 
         sendEvent("onTrackingFailed", errorInfo)
+        // Late upload or analysis errors do not reject a new start.
+        let code = error.errorCode.code
+        if let failed = trackingStart.failedCreation(code: code) {
+            failed.pending.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
+            cleanUpFailedCreation(failed.id, manager: currentManager)
+            return
+        }
+        switch code {
+        case 10000...10002, 11001...11003, 11008, 11010, 11403, 11404, 11500, 22000...22999:
+            trackingStart.finish()?.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
+        default:
+            break
+        }
     }
 
-    public func didCreate() {
-        attemptGetSessionId(retriesLeft: 5, retryInterval: 1.0)
+    // didFail runs before start unwinds. A stop during that interval is
+    // deferred and dropped if no session opened (TrackingOrchestrator:295).
+    private func cleanUpFailedCreation(_ id: UUID, manager: Asleep.SleepTrackingManager?, probes: Int = 100) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            let done = trackingStart.cleanUp(id, alive: Asleep.isSleepTrackingAlive(), lastProbe: probes == 1) {
+                manager?.stopTracking()
+            }
+            if !done { self.cleanUpFailedCreation(id, manager: manager, probes: probes - 1) }
+        }
+    }
+
+    func didCreate() {
+        switch trackingStart.created() {
+        case .started(let call):
+            attemptGetSessionId(retriesLeft: 5, retryInterval: 1.0)
+            call.resolve(nil)
+        case .cancel:
+            currentManager?.stopTracking()
+        case .ignore:
+            break
+        }
     }
 
     private func attemptGetSessionId(retriesLeft: Int, retryInterval: TimeInterval) {
-        if let sessionId = trackingManager?.getTrackingStatus().sessionId {
+        guard Asleep.isSleepTrackingAlive() else { return }
+        if let sessionId = currentManager?.getTrackingStatus().sessionId {
             sendEvent("onTrackingCreated", ["sessionId": sessionId])
             return
         }
@@ -624,27 +726,28 @@ extension AsleepModule: AsleepSleepTrackingManagerDelegate {
         }
     }
 
-    public func didUpload(sequence: Int) {
+    func didUpload(sequence: Int) {
         sendEvent("onTrackingUploaded", ["sequence": sequence])
     }
 
-    public func didClose(sessionId: String) {
+    func didClose(sessionId: String) {
         sendEvent("onTrackingClosed", ["sessionId": sessionId])
     }
 
-    public func didInterrupt() {
+    func didInterrupt() {
         sendEvent("onTrackingInterrupted", [:])
     }
 
-    public func didResume() {
+    func didResume() {
         sendEvent("onTrackingResumed", [:])
     }
 
-    public func micPermissionWasDenied() {
+    func micPermissionWasDenied() {
         sendEvent("onMicPermissionDenied", [:])
+        trackingStart.finish()?.reject("PERMISSION_DENIED", "Microphone permission was denied")
     }
 
-    public func analysing(session: Asleep.Model.Session) {
+    func analysing(session: Asleep.Model.Session) {
         sendEvent("onDebugLog", ["message": "Analysing session: \(session)"])
 
         // Convert session to dictionary and send as analysis result

@@ -8,13 +8,17 @@ The examples use service-based sleep tracking through `initAsleepConfig()`. ODA 
 
 ## Integration flow
 
+Await `startTracking()` for native creation (Android `onStart`, iOS `didCreate`). The UI can show tracking while the request is pending. Handle microphone denial, start failures and a 60-second confirmation timeout. A stop requested while starting waits for creation.
+
+Await `stopTracking()` before clearing recovery metadata. A bridge acknowledgement does not complete the action. It waits for a close event, rejects on terminal failure and times out after 60 seconds without confirmation. A negative liveness probe yields `TRACKING_INACTIVE` and clears active state without asserting a successful close. A failed or inconclusive probe yields `STOP_TRACKING_FAILED`. A stop during startup can also wait up to 60 seconds for that start before issuing stop. Allow up to two additional seconds for the final liveness probe.
+
 ```mermaid
 flowchart LR
     A["App starts"] --> B["Mount useAsleep or initialize listeners"]
     B --> C["checkAndRestoreTracking()"]
-    C --> D["await initAsleepConfig()"]
+    C --> D["Configure idle SDK or restore known Android owner"]
     D --> E["checkBatteryOptimization()"]
-    E --> F{"Android service restored?"}
+    E --> F{"Recording active?"}
     F -- "Yes" --> G["Render restored SDK state"]
     F -- "No" --> H["User starts tracking"]
     H --> I["Check and request permission"]
@@ -28,7 +32,7 @@ flowchart LR
 
 Three rules prevent most integration failures:
 
-1. Complete the Android service-restoration check before configuration, and always configure afterward—even when it finds a live session.
+1. Check for surviving tracking before configuration. These instructions require the unreleased native bridge. In 2.1.0, initializing after Android process loss may close a live session.
 2. Request runtime permissions only from a user action. `startTracking()` checks permissions but does not request them.
 3. Treat the SDK state as native facts. Keep product workflow, persistence, timers, retries, UI, and analytics in the app.
 
@@ -88,6 +92,7 @@ Run this sequence once from the app-level integration owner:
 
 ```tsx
 import { useCallback } from "react";
+import { Platform } from "react-native";
 import { useAsleep } from "react-native-asleep";
 
 export function useSleepTrackingBootstrap(stableUserId?: string) {
@@ -101,7 +106,9 @@ export function useSleepTrackingBootstrap(stableUserId?: string) {
       userId: stableUserId,
     };
 
-    await asleep.initAsleepConfig(config);
+    if (!restoration.hasActiveSession || (Platform.OS === "android" && stableUserId)) {
+      await asleep.initAsleepConfig(config);
+    }
 
     const battery = await asleep.checkBatteryOptimization();
 
@@ -122,24 +129,24 @@ export function useSleepTrackingBootstrap(stableUserId?: string) {
 
 ### Why this order is required
 
-- `checkAndRestoreTracking()` asks Android native code whether tracking survived the JavaScript process and reconnects the service when needed. On iOS, the method is a required cross-platform prerequisite but returns `{ hasActiveSession: false }`; iOS has no persistent service to reconnect.
-- `initAsleepConfig()` remains required after that check. A restored session does not mean the current JavaScript process has configured the SDK and report APIs.
-- `await initAsleepConfig()` resolves after the native user join has created the tracking and report managers, and rejects when the join fails, on both platforms. Await the action itself rather than `onUserJoined`: the Android restored-service fast path resolves without emitting that event.
-- A second `initAsleepConfig()` while one is in progress rejects with `OPERATION_IN_PROGRESS`. When switching users, let the previous call settle before starting the next. The native SDKs ignore an init, with no callback, while tracking is starting or stopping or while a previous init is still waiting for its response; on iOS the call then rejects with `INITIALIZATION_FAILED` after 60 seconds (a late SDK answer to it is applied and emits `onUserJoined`/`onUserJoinFailed` only if no newer `initAsleepConfig()` has started; otherwise it is ignored and per-user calls stay blocked until the next successful init), and a new call made while the SDK is still busy with the previous one can time out the same way; on Android it stays pending. Avoid calling `initAsleepConfig()` during a start or stop.
+- `checkAndRestoreTracking()` reports recorder liveness. It reconnects the Android listener. On iOS only a JS reload within the same process can retain the manager. Do not reinitialize while it is active.
+- With an active Android recorder, pass the saved SDK user ID and the original credentials for this account and environment. The native bridge restores the saved configuration without a new join. An unknown owner or a mismatch must never trigger a retry with a new identity.
+- Await `initAsleepConfig()` to confirm the idle user join or Android restore. Restoration does not emit `onUserJoined`.
+- A concurrent initialization rejects with `OPERATION_IN_PROGRESS`. Wait for any start or stop to finish before configuration.
 - `checkBatteryOptimization()` marks the required prerequisite as checked. On iOS it resolves with `{ exempted: true, platform: "ios" }`.
 - `startTracking()` rejects with `MISSING_PREREQUISITE` if restoration or the battery check has not run.
 
-Do not run restoration and configuration concurrently. Do not skip configuration when `hasActiveSession` is `true`.
+Serialize restoration and configuration. Keep Stop available if configuration fails or was deferred. Configure again after close before starting another session.
 
-If initialization fails, keep tracking controls disabled and offer an app-owned retry action. Do not convert the failure into an apparently ready state.
+If initialization fails, keep new starts disabled and offer an app-owned retry.
 
 Do not commit the API key to source control. Load it through the secret or configuration mechanism used by the app's build environment.
 
-Token authentication uses the same actions: pass `{ appId, appSecret }` instead of `{ apiKey }` to `setup()` or `initAsleepConfig()`. The two forms are mutually exclusive (`AsleepCredentials`); neither, both, an incomplete pair, or an empty value rejects with `INVALID_ARGUMENT` before the native call. On Android, the restored-service fast path recognizes the same `appId` and `userId` as the running session, so restore works in token mode as it does with an API key. Treat `appSecret` with the same secret handling as the API key.
+Token authentication uses the same actions: pass `{ appId, appSecret }` instead of `{ apiKey }` to `setup()` or `initAsleepConfig()`. The two forms are mutually exclusive (`AsleepCredentials`); neither, both, an incomplete pair, or an empty value rejects with `INVALID_ARGUMENT` before the native call. Android 3.3.3 can restore saved token-mode configuration with the original credentials. Treat `appSecret` with the same secret handling as the API key.
 
 ### Stable user identity
 
-If the app supplies `userId`, persist the stable identifier in app storage and reuse it on later initialization. The SDK exposes the current native `userId`, but account mapping and guest-to-member policy belong to the app.
+Persist the issued SDK `userId` per account and environment even when the first call omits it. The SDK exposes the current native `userId`, but account mapping and guest-to-member policy belong to the app.
 
 Do not reconfigure a live session with a different product identity. Define any identity migration policy outside the SDK.
 
@@ -220,7 +227,7 @@ async function startSleepTracking() {
 
 async function handleTrackingPress() {
   const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
+    asleep.isTracking || (asleep.error?.category === "recordingDead" && !asleep.didClose);
 
   if (shouldStop) {
     await asleep.stopTracking();
@@ -268,7 +275,7 @@ The SDK does not expose wall-clock tracking duration. Store a start timestamp in
 | Concern | Android | iOS |
 |---|---|---|
 | Background operation | Foreground service with a persistent notification | Audio background mode |
-| Cold restoration | `checkAndRestoreTracking()` reconnects the live service | No persistent service; the check returns `false` |
+| Cold restoration | `checkAndRestoreTracking()` reconnects the live service | Only a JS reload can retain the native manager |
 | Battery prerequisite | Exemption is required and checked again by `startTracking()` | Check resolves as exempted |
 | Runtime permissions | Microphone; notification is also requested on API 33+ | Microphone |
 | Interruption recovery | `resumeTracking()` is unsupported | `resumeTracking()` is available |
@@ -454,7 +461,7 @@ Integrate them around SDK state and events. Their failure should not silently sk
 - [ ] Verify the Android foreground-service notification.
 - [ ] Verify battery exemption, settings return, and the second check.
 - [ ] On Android, start tracking, kill the JavaScript app process, reopen it, and restore the live session.
-- [ ] Verify `initAsleepConfig()` still runs after an Android session is restored.
+- [ ] Confirm Android restoration performs no fresh join, preserves the same session and receives later uploads. Verify Stop remains reachable if identity verification fails.
 - [ ] Keep tracking through background and foreground transitions.
 - [ ] On iOS, trigger an audio interruption and verify foreground recovery through a later upload.
 - [ ] Verify each handled error category against its documented action.

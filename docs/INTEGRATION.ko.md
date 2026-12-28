@@ -6,17 +6,17 @@
 
 이 문서는 `react-native-asleep`을 실제 서비스 앱에 연동할 때 필요한 수명 주기, 상태 소유권, 복구, 리포트 처리, 출시 전 검증을 설명합니다. 설치와 첫 측정은 먼저 [README](../README.ko.md)를 참고하세요.
 
-아래의 복원 후 항상 초기화하는 흐름은 `initAsleepConfig()`를 사용하는 서비스 방식의 수면 측정을 기준으로 합니다. 새 ODA(On-Device Analysis) 세션은 `setup()`으로 구성하지만, `setup()`은 활성 tracking 중에는 호출할 수 없으므로 복원 정책을 별도로 설계해야 합니다.
+아래 흐름은 `initAsleepConfig()`를 사용하는 서비스 방식의 수면 측정을 기준으로 합니다. 새 ODA(On-Device Analysis) 세션은 `setup()`으로 구성하지만, `setup()`은 활성 tracking 중에는 호출할 수 없으므로 복원 정책을 별도로 설계해야 합니다.
 
 ## 1. 전체 수명 주기
 
-정상 경로와 복원 경로 모두 같은 초기화 단계를 거칩니다.
+아래는 미출시 브리지 기준입니다. 2.1.0에서는 Android 복원 직후 재초기화가 진행 중인 세션을 닫을 수 있습니다.
 
 ```text
 앱 시작
 → useAsleep() mount 또는 Asleep.initialize()
 → checkAndRestoreTracking()
-→ initAsleepConfig()                    // user join 완료까지 대기
+→ initAsleepConfig()                    // 대기 상태 또는 Android의 소유자 확인 후 복원
 → checkBatteryOptimization()
 → 사용자 동작에서 권한 요청
 → startTracking()                       // 활성 세션이 없을 때만
@@ -34,14 +34,15 @@
 | `requestRequiredPermissions()` | 사용자 동작에서 런타임 권한 요청 |
 | `startTracking()` | 새 native session 시작 |
 
-복원된 session이 있어도 초기화를 생략하지 않습니다. `initAsleepConfig()`는 tracking 상태에서도 호출할 수 있도록 설계되어 있습니다. 반대로 기존 session이 활성 상태라면 `startTracking()`을 다시 호출하지 않습니다.
+Android 측정이 살아 있으면 같은 계정과 환경에 저장한 SDK 사용자 ID와 기존 인증 정보로 구성을 복원합니다. ID가 없거나 일치하지 않으면 새 가입을 시도하지 말고 종료 기능을 유지하세요.
 
-iOS bridge는 복원 가능한 session을 보고하지 않지만 `startTracking()`의 공통 선행 조건을 충족하기 위해 `checkAndRestoreTracking()`을 호출합니다. 실제 service 재연결은 Android 전용입니다.
+iOS는 같은 프로세스에서 JS가 다시 로드될 때 측정이 유지될 수 있습니다. 진행 중에는 재초기화하지 마세요.
 
 앱 최상단의 한 곳에서 이 순서를 실행하고, 여러 화면이 각각 초기화를 시작하지 않도록 하세요.
 
 ```tsx
 import { useCallback, useState } from "react";
+import { Platform } from "react-native";
 import { useAsleep } from "react-native-asleep";
 
 export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
@@ -50,13 +51,14 @@ export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
   const [isBatteryExempted, setIsBatteryExempted] = useState(false);
 
   const initialize = useCallback(async () => {
-    await asleep.checkAndRestoreTracking();
+    const { hasActiveSession } = await asleep.checkAndRestoreTracking();
 
     const config = {
       apiKey,
       userId: stableUserId,
     };
 
+    if (hasActiveSession && (Platform.OS === "ios" || !stableUserId)) return;
     await asleep.initAsleepConfig(config);
 
     const battery = await asleep.checkBatteryOptimization();
@@ -75,7 +77,7 @@ export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
 }
 ```
 
-두 플랫폼 모두 `await initAsleepConfig()`는 native user join이 tracking/report manager를 만든 뒤 resolve되고, join이 실패하면 reject됩니다. `onUserJoined`가 아니라 `initAsleepConfig()` 자체의 Promise를 기다리세요. Android의 복원된 service 빠른 경로는 Promise를 resolve하지만 `onUserJoined`를 보내지 않습니다. 진행 중인 호출이 있을 때 다시 호출하면 `OPERATION_IN_PROGRESS`로 reject되므로, 사용자를 전환할 때는 앞선 호출이 끝난 뒤 다음 호출을 시작하세요. native SDK는 트래킹이 시작·종료 중이거나 앞선 init이 응답을 기다리는 중이면 init을 콜백 없이 무시합니다. 이때 iOS는 60초 뒤 `INITIALIZATION_FAILED`로 reject됩니다. SDK가 그 호출에 늦게 응답하면, 그 뒤에 새 `initAsleepConfig()`가 시작되지 않았을 때만 반영되고 `onUserJoined`/`onUserJoinFailed`가 전달됩니다. 새 호출이 시작된 뒤라면 무시되며 다음 init이 성공할 때까지 사용자별 기능은 막힌 상태로 남습니다. SDK가 앞선 호출을 처리하는 동안 새로 한 호출도 같은 방식으로 timeout될 수 있습니다. Android는 대기 상태로 남습니다. 시작·종료 중에는 `initAsleepConfig()`를 호출하지 마세요.
+초기 가입이나 Android 설정 복원 시 `initAsleepConfig()`의 Promise를 기다리세요. 복원 시에는 가입 이벤트가 발생하지 않습니다. 발급된 사용자 ID를 계정별로 저장하고 재사용하세요.
 
 앱의 integration owner에서 `initialize()`를 한 번 호출하고 실패하면 tracking UI를 비활성화한 채 앱이 소유한 재시도 동작을 제공하세요.
 
@@ -228,7 +230,7 @@ async function startSleepTracking() {
 
 async function handleTrackingPress() {
   const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
+    asleep.isTracking || (asleep.error?.category === "recordingDead" && !asleep.didClose);
 
   if (shouldStop) {
     await asleep.stopTracking();
@@ -250,7 +252,9 @@ async function handleTrackingPress() {
 
 녹음 일부만 분석하려면 `stopTracking({ analysisRange: { start, end } })`를 전달합니다. 두 경계가 모두 유효한 `Date`이고 `start`가 `end`보다 최소 1초(초 단위 기준) 앞서지 않으면 wrapper가 native 호출 전에 `INVALID_ARGUMENT`로 reject합니다. 이 검사가 없으면 native SDK는 구간을 버리고 종료 Promise가 resolve된 뒤에야 실패를 알립니다. 나머지 종료 흐름과 상태 처리는 일반 종료와 같습니다. 검사를 통과한 구간도 서버가 무시할 수 있으며, 그 경우 앱에 통지 없이 session 전체가 분석됩니다. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`를 보내면 분석된 데이터가 없는 session(`missing_data_ratio` 1.0)이 되고 이후 `reanalyze()`도 30410으로 실패하는 것을 실기기에서 확인했습니다. `startTracking()`이 끝나기 전에 앱이 기록한 시각을 `start`로 쓰지 마세요. 어떤 구간을 보낼지(예: 사용자가 확인한 취침 시각부터)는 앱 정책입니다.
 
-정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
+`startTracking()`은 Android의 `onStart` 또는 iOS의 `didCreate`까지 기다립니다. 마이크 권한 거부, 시작 실패, 60초 내 미응답을 처리하세요. 시작 중 종료를 요청하면 먼저 생성 결과를 기다립니다.
+
+종료 콜백이 60초 내에 오지 않거나 종료 오류가 발생하면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 상태를 재확인하세요. 정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
 
 버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
 
@@ -402,7 +406,7 @@ wrapper는 bridge 호출 전에 native와 같은 범위를 검증하고 `INVALID
 ### 수명 주기와 복구
 
 - [ ] `checkAndRestoreTracking()` → `initAsleepConfig()` → `checkBatteryOptimization()` 순서 확인
-- [ ] 활성 session 복원 뒤에도 `initAsleepConfig()`가 실행되는지 확인
+- [ ] Android 복원 시 신규 가입 없이 동일 세션에서 업로드가 이어지는지 확인
 - [ ] 활성 session에서 `startTracking()`을 중복 호출하지 않는지 확인
 - [ ] Android 앱 process 종료 후 foreground service session 복원
 - [ ] iOS 오디오 중단 후 foreground `resumeTracking()`과 다음 upload 확인
