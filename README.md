@@ -29,7 +29,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 
 | react-native-asleep | iOS SDK | Android SDK |
 |---|---|---|
-| Unreleased | 3.3.3 | 3.3.2 |
+| Unreleased | 3.3.3 | 3.3.3 |
 | 2.1.0 | 3.3.3 | 3.3.1 |
 | 2.0.0 | 3.3.2 | 3.3.1 |
 | 1.0.17 – 1.2.0 | 3.2.0 | 3.2.1 |
@@ -37,7 +37,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
-The unreleased Android 3.3.2 update fixes stale-session handling when starting or restoring tracking and retries upload HTTP 408 responses instead of terminating tracking. Keep calling `checkAndRestoreTracking()` before initialization to reconnect to an existing session. iOS stays on the released 3.3.3 SDK.
+The unreleased Android 3.3.3 update isolates the SDK database from host app databases and migrates recognized legacy SDK state. Upstream also fixes authentication restoration, callbacks after reconnecting or stopping restored tracking, and current sleep data requests during service connection. Keep calling `checkAndRestoreTracking()` before initialization to reconnect to an existing session. iOS stays on the released 3.3.3 SDK.
 
 1.2.0 already contained the breaking v2 API; 2.0.0 is the semver-correct release of that API.
 
