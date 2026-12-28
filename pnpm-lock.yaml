@@ -235,6 +235,9 @@ importers:
       expo:
         specifier: ^53.0.9
         version: 53.0.27(@babel/core@7.29.6(supports-color@8.1.1))(@expo/dom-webview@55.0.5)(react-native@0.79.2(@babel/core@7.29.6(supports-color@8.1.1))(@types/react@19.0.14)(react@19.0.0)(supports-color@8.1.1))(react@19.0.0)(supports-color@8.1.1)
+      expo-file-system:
+        specifier: ~18.1.11
+        version: 18.1.11(@expo/dom-webview@55.0.5)(expo@53.0.27)(react-native@0.79.2(@babel/core@7.29.6(supports-color@8.1.1))(@types/react@19.0.14)(react@19.0.0)(supports-color@8.1.1))
       expo-modules-core:
         specifier: ~2.5.0
         version: 2.5.0

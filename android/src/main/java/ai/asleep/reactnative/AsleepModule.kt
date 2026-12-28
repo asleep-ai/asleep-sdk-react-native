@@ -490,7 +490,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Report retrieval failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("REPORT_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "REPORT_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -521,7 +521,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Get report list failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("GET_REPORT_LIST_FAILED", errorMessage, null)
+                        rejectWithSdkCode(promise, "GET_REPORT_LIST_FAILED", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -549,7 +549,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Delete session failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("DELETE_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "DELETE_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -577,7 +577,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Average report retrieval failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("AVERAGE_REPORT_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "AVERAGE_REPORT_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -779,7 +779,7 @@ class AsleepModule : Module() {
                                     override fun onFail(errorCode: Int, detail: String) {
                                         val errorMessage = "Get current sleep data failed: errorCode=$errorCode, detail=$detail"
                                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                                        promise.reject("ANALYSIS_ERROR", errorMessage, null)
+                                        rejectWithSdkCode(promise, "ANALYSIS_ERROR", errorCode, errorMessage)
                                     }
                                 })
                                 return@launch

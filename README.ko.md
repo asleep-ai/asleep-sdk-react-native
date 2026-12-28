@@ -21,7 +21,7 @@ Asleep의 AI 기술로 기기 마이크의 오디오를 분석하는 React Nativ
 |---|---|
 | React Native | 0.74 이상 |
 | React | 18.2 이상 |
-| iOS deployment target | 14.0 이상 |
+| iOS deployment target | 15.0 이상 |
 | Android `minSdkVersion` | 24 이상 |
 
 현재 예제 앱은 React Native 0.79.2, Expo 53, React 19.0.0, Android compile/target SDK 34를 기준으로 검증합니다.
@@ -318,7 +318,7 @@ iOS SDK 3.3.3, Android SDK 3.3.1 기준 동작입니다.
 - 다른 식별자는 서버에 새 제품을 만들고, 이는 과금 대상이 될 수 있습니다. 기기의 실제 시리얼 번호나 MAC 주소를 사용하고, 운영 credential로 placeholder나 테스트 값을 보내지 마세요.
 - `apiKey`나 `appId`를 바꾸면 저장된 credential이 삭제되고, 다음 `productInfo` 포함 `setup()`에서 다시 등록합니다.
 - 등록은 `setup()`을 막는 단계입니다. 실패하면 setup 전체가 `SETUP_FAILED` 코드로 실패하며 `error.sdkCode`는 13400(거부: 429를 제외한 4xx 또는 입력 사전 검사 실패. 입력이나 계약을 수정하세요) 또는 13000(네트워크, 5xx, 429, 응답 해석 실패. 나중에 다시 시도하세요)입니다. SDK는 네트워크 실패, 5xx, 429를 2, 4, 8초 뒤에 재시도한 다음 13000을 보고합니다. 오프라인에서는 실패가 도착하기까지 약 1.5-3분이 걸릴 수 있습니다. 실패 후 native SDK는 설정되지 않은 상태로 돌아가며 `setup()`을 다시 호출할 수 있습니다.
-- Android에서 `setup()`은 등록과 setup이 끝난 뒤 resolve됩니다. iOS에서 `setup()`은 native 호출이 시작되면 반환되고, 등록이 끝나기 전에 `isSetupComplete`가 `true`일 수 있습니다. tracking을 시작하기 전에 `addEventListener()`로 `onSetupDidComplete` 또는 `onSetupDidFail`을 기다리고, 둘 중 하나가 도착하기 전에는 `setup()`을 다시 호출하지 마세요. native SDK는 실행 중인 setup이 있으면 두 번째 `setup()`을 callback 없이 무시합니다.
+- `setup()`은 등록과 setup이 끝난 뒤 resolve되고, 실패하면 reject됩니다. 그 전까지 `isSetupComplete`는 `false`입니다. 실패한 뒤에는 측정을 시작하지 마세요. 이전에 등록된 기기로 session이 기록될 수 있습니다. 실행 중에 `setup()`을 다시 호출하면 `OPERATION_IN_PROGRESS`로 reject됩니다.
 
 ### `useAsleep()`
 
@@ -328,7 +328,7 @@ React 컴포넌트에서 상태와 action을 사용하고 네이티브 listener 
 
 - `status`: `"idle"`, `"tracking"`, `"paused"`, `"recoveryRequired"`
 - `isTracking`: `status`가 `"idle"`이 아닐 때 `true` (`recordingDead`는 native session이 열려 있어도 예외적으로 `false`)
-- `isRecoveryRequired`: iOS foreground 복구가 필요한 상태
+- `isRecoveryRequired`: 사용자가 앱을 열어야 iOS가 녹음을 재개할 수 있는 상태
 - `sessionId`, `userId`, `analysisResult`, `error`
 
 대표 action:
@@ -390,9 +390,9 @@ const saved = await asleep.fetchUserMetadata(); // AsleepUserMetadata | null
 
 | `error.category` | 기본 처리 |
 |---|---|
-| `terminal` | 기존 native session은 종료됨. 새 측정을 시작 |
+| `terminal` | 측정이 종료됨. `initAsleepConfig()`를 다시 호출한 뒤 새 측정을 시작 |
 | `recordingDead` | 녹음기는 종료됐지만 session은 열려 있음. `stopTracking()` 후 새 측정 |
-| `recoveryRequired` | session은 살아 있음. iOS foreground에서 `resumeTracking()` |
+| `recoveryRequired` | session은 살아 있음. 앱이 foreground로 돌아오면 iOS SDK가 자동으로 재개 |
 | `transient` | session을 유지하며 이후 상태와 업로드를 관찰 |
 | `unknown` | 정상으로 가정하지 말고 기록·관찰 |
 

@@ -259,7 +259,7 @@ describe("tracking failure classification", () => {
     expect(state.didClose).toBe(false);
   });
 
-  it.each([22400, 11403, 11404, 11008])("classifies start failure %i as terminal and leaves tracking", (sdkCode) => {
+  it.each([22400, 11403, 11404])("classifies start failure %i as terminal and leaves tracking", (sdkCode) => {
     const listener = jest.fn();
     const unsubscribe = useAsleepStore.subscribe(listener);
     mockEmitter.__emit("onTrackingFailed", { code: "UNKNOWN_ERROR", message: "start failed", sdkCode });
@@ -1337,5 +1337,180 @@ describe("setup productInfo", () => {
     const error = await asleepActions.setup({ apiKey: "key", productInfo }).catch((e) => e);
     expect(error).toBe(useAsleepStore.getState().error);
     expect(error).toMatchObject({ code: "SETUP_FAILED", sdkCode: 13400, message: "rejected" });
+  });
+});
+
+// Each block follows a passage in the native SDK documentation.
+describe("official native contracts", () => {
+  // ios-sleep-tracking-manager: "If the session close request itself fails, only
+  // didFail(error:) is called, and didClose ... do not proceed."
+  it.each([24000, 24400, 24401, 24403, 24404, 24500])("iOS close failure %i never reports a close", async (sdkCode) => {
+    resetState({ trackingStatus: "tracking", sessionId: "live" });
+    const stop = asleepActions.stopTracking();
+    mockEmitter.__emit("onTrackingFailed", { code: "UNKNOWN_ERROR", message: "close failed", sdkCode });
+    await expect(stop).rejects.toMatchObject({ category: "terminal", sdkCode });
+    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: false, sessionId: "live" });
+
+    // A second stop must not turn the failed close into a success.
+    useAsleepStore.setState({ error: null });
+    mockModule.stopTracking.mockRejectedValueOnce({ code: "TRACKING_INACTIVE" });
+    await expect(asleepActions.stopTracking()).rejects.toMatchObject({ code: "TRACKING_INACTIVE" });
+    expect(useAsleepStore.getState().didClose).toBe(false);
+  });
+
+  // android-begin-end-sleep-tracking: ERR_CLOSE_* "will automatically terminate,
+  // triggering the onFinish() callback".
+  it("Android close failure keeps its documented termination", () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    resetState({ trackingStatus: "tracking", sessionId: "live" });
+    mockEmitter.__emit("onTrackingFailed", { code: "TRACKING_FAILED", message: "close failed", sdkCode: 24500 });
+    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true });
+  });
+
+  // ios-sdk-v333: 11008 during tracking, "then the session is closed normally and didClose is called".
+  describe("iOS insufficient storage (11008)", () => {
+    const storageFull = { code: "UNKNOWN_ERROR", message: "storage", sdkCode: 11008 };
+
+    it.each([false, true])("waits for didClose during tracking, logging %s", (showDebugLog) => {
+      resetState({ trackingStatus: "tracking", sessionId: "live", isAnalyzing: true, showDebugLog });
+      const listener = jest.fn();
+      const unsubscribe = useAsleepStore.subscribe(listener);
+      mockEmitter.__emit("onTrackingFailed", storageFull);
+      unsubscribe();
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(useAsleepStore.getState()).toMatchObject({
+        trackingStatus: "tracking",
+        didClose: false,
+        isAnalyzing: false,
+        error: { category: "terminal", sdkCode: 11008 },
+      });
+      mockEmitter.__emit("onTrackingClosed", { sessionId: "live" });
+      expect(useAsleepStore.getState()).toMatchObject({
+        trackingStatus: "idle",
+        didClose: true,
+        sessionId: "live",
+        error: { sdkCode: 11008 },
+      });
+    });
+
+    it("lets a pending stop resolve on the close that follows", async () => {
+      resetState({ trackingStatus: "tracking", sessionId: "live" });
+      const stop = asleepActions.stopTracking();
+      mockEmitter.__emit("onTrackingFailed", storageFull);
+      mockEmitter.__emit("onTrackingClosed", { sessionId: "live" });
+      await expect(stop).resolves.toBeUndefined();
+    });
+
+    it("waits for didClose when the session exists before the start promise settles", async () => {
+      resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
+      mockModule.startTracking.mockImplementationOnce(async () => {
+        mockEmitter.__emit("onTrackingCreated", { sessionId: "new" });
+        mockEmitter.__emit("onTrackingFailed", storageFull);
+      });
+      await asleepActions.startTracking();
+      expect(useAsleepStore.getState()).toMatchObject({
+        trackingStatus: "tracking",
+        didClose: false,
+        error: { sdkCode: 11008 },
+      });
+    });
+
+    it("ends a pending start, which never created a session", async () => {
+      resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
+      mockModule.startTracking.mockImplementationOnce(async () => {
+        mockEmitter.__emit("onTrackingFailed", storageFull);
+        throw Object.assign(new Error("storage"), { code: "START_TRACKING_FAILED:11008" });
+      });
+      await expect(asleepActions.startTracking()).rejects.toMatchObject({ category: "terminal", sdkCode: 11008 });
+      expect(useAsleepStore.getState().trackingStatus).toBe("idle");
+    });
+  });
+
+  // android-error-codes: 11005 reads zero input, 11006 "recovers normally".
+  describe("silence signals", () => {
+    beforeEach(() => resetState({ trackingStatus: "tracking", sessionId: "live" }));
+    const silenced = { code: "TRACKING_FAILED", message: "silenced", sdkCode: 11005 };
+    const unsilenced = { code: "TRACKING_FAILED", message: "unsilenced", sdkCode: 11006 };
+
+    it.each([false, true])("11006 clears the 11005 warning in one update each, logging %s", (showDebugLog) => {
+      useAsleepStore.setState({ showDebugLog });
+      const listener = jest.fn();
+      const unsubscribe = useAsleepStore.subscribe(listener);
+      mockEmitter.__emit("onTrackingFailed", silenced);
+      expect(useAsleepStore.getState().error).toMatchObject({ category: "transient", sdkCode: 11005 });
+      mockEmitter.__emit("onTrackingFailed", unsilenced);
+      unsubscribe();
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(useAsleepStore.getState()).toMatchObject({ error: null, trackingStatus: "tracking" });
+    });
+
+    it("11006 preserves an unrelated error", () => {
+      const other = new AsleepError("UPLOAD", "upload", { category: "transient", sdkCode: 23500 });
+      useAsleepStore.setState({ error: other });
+      mockEmitter.__emit("onTrackingFailed", unsilenced);
+      expect(useAsleepStore.getState().error).toBe(other);
+    });
+  });
+
+  // ios-setup: "Always start tracking after you receive setupDidComplete()".
+  describe("setup completion", () => {
+    it("allows init from onSetupDidComplete and keeps it locked when the setup promise settles", async () => {
+      let resolveSetup!: () => void;
+      let resolveInit!: (value: { userId: string }) => void;
+      mockModule.setup.mockReturnValueOnce(new Promise<void>((resolve) => (resolveSetup = resolve)));
+      mockModule.initAsleepConfig.mockReturnValueOnce(new Promise((resolve) => (resolveInit = resolve)));
+      const setup = asleepActions.setup({ apiKey: "key" });
+      expect(toPublicState(useAsleepStore.getState()).isSetupComplete).toBe(false);
+      mockEmitter.__emit("onSetupDidComplete", undefined);
+      const init = asleepActions.initAsleepConfig({ apiKey: "key" });
+      resolveSetup();
+      await setup;
+      expect(useAsleepStore.getState().setupStatus).toBe("inProgress");
+      resolveInit({ userId: "user" });
+      await init;
+      expect(useAsleepStore.getState()).toMatchObject({ setupStatus: "complete", isUserConfigReady: true });
+    });
+
+    it("keeps a retry from onSetupDidFail in progress when the first promise rejects", async () => {
+      let rejectFirst!: (error: Error) => void;
+      let resolveRetry!: () => void;
+      mockModule.setup
+        .mockReturnValueOnce(new Promise<void>((_, reject) => (rejectFirst = reject)))
+        .mockReturnValueOnce(new Promise<void>((resolve) => (resolveRetry = resolve)));
+      const first = asleepActions.setup({ apiKey: "key" });
+      mockEmitter.__emit("onSetupDidFail", { error: "network", sdkCode: 13000 });
+      const retry = asleepActions.setup({ apiKey: "key" });
+      rejectFirst(Object.assign(new Error("network"), { code: "SETUP_FAILED:13000" }));
+      await expect(first).rejects.toMatchObject({ sdkCode: 13000 });
+      expect(useAsleepStore.getState().setupStatus).toBe("inProgress");
+      resolveRetry();
+      await retry;
+      expect(useAsleepStore.getState().setupStatus).toBe("complete");
+    });
+
+    it.each([
+      ["onSetupDidComplete", undefined],
+      ["onSetupDidFail", { error: "late", sdkCode: 13000 }],
+    ])("a late %s does not unlock a pending init", async (event, payload) => {
+      let resolveInit!: (value: { userId: string }) => void;
+      mockModule.initAsleepConfig.mockReturnValueOnce(new Promise((resolve) => (resolveInit = resolve)));
+      const init = asleepActions.initAsleepConfig({ apiKey: "key" });
+      mockEmitter.__emit(event, payload);
+      expect(useAsleepStore.getState().setupStatus).toBe("inProgress");
+      resolveInit({ userId: "user" });
+      await init;
+      expect(useAsleepStore.getState().setupStatus).toBe("complete");
+    });
+  });
+
+  // ios-error-codes: "Branch your app logic on the case or the 5-digit code."
+  it.each([
+    ["getReport", () => asleepActions.getReport("s"), "REPORT_ERROR", 32404],
+    ["getReportList", () => asleepActions.getReportList("a", "b"), "GET_REPORT_LIST_FAILED", 33500],
+    ["getAverageReport", () => asleepActions.getAverageReport("a", "b"), "AVERAGE_REPORT_ERROR", 34500],
+    ["deleteSession", () => asleepActions.deleteSession("s"), "DELETE_ERROR", 26404],
+  ] as const)("%s exposes the native SDK code", async (method, call, code, sdkCode) => {
+    mockModule[method].mockRejectedValueOnce(Object.assign(new Error("failed"), { code: `${code}:${sdkCode}` }));
+    await expect(call()).rejects.toMatchObject({ code, sdkCode });
   });
 });

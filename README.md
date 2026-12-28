@@ -20,7 +20,7 @@ Sleep tracking for React Native and Expo apps, powered by Asleep's AI technology
 |---|---|
 | React Native | 0.74 |
 | React | 18.2 |
-| iOS deployment target | 14.0 |
+| iOS deployment target | 15.0 |
 | Android `minSdkVersion` | 24 |
 
 The example app is currently verified with React Native 0.79.2, Expo 53, React 19.0.0, and Android compile/target SDK 34.
@@ -319,7 +319,7 @@ Behavior as of iOS SDK 3.3.3 and Android SDK 3.3.1:
 - A different identifier creates a new product on the server, which may be billable. Use the device's real serial number or MAC address, and never send placeholder or test values with production credentials.
 - Changing the `apiKey` or `appId` drops the stored credential, and the next `setup()` with `productInfo` registers again.
 - Registration blocks `setup()`. A failure fails the whole setup with code `SETUP_FAILED` and `error.sdkCode` 13400 (rejected: a 4xx other than 429, or failed input checks; fix the input or the contract) or 13000 (network, 5xx, 429, or an unreadable response; retry later). The SDK retries network failures, 5xx and 429 after 2, 4 and 8 seconds before reporting 13000. Offline, the failure can take about 1.5-3 minutes to arrive. After a failure the native SDK is left unconfigured and `setup()` can be called again.
-- On Android, `setup()` resolves after registration and setup complete. On iOS, `setup()` returns once the native call starts, and `isSetupComplete` can be `true` before registration finishes. Wait for `onSetupDidComplete` or `onSetupDidFail` through `addEventListener()` before starting tracking, and do not call `setup()` again until one arrives: the native SDK ignores a second `setup()` while one is running, without a callback.
+- `setup()` resolves after registration and setup complete, and rejects when they fail. `isSetupComplete` stays `false` until then. Do not start tracking after a failure: the session could be recorded with the previously registered device. A second `setup()` while one is running rejects with `OPERATION_IN_PROGRESS`.
 
 ### `useAsleep()`
 
@@ -332,7 +332,7 @@ Important state:
 | `status` | `"idle"`, `"tracking"`, `"paused"`, or `"recoveryRequired"` |
 | `isTracking` | `true` for every status except `"idle"` |
 | `isTrackingPaused` | The native session is temporarily interrupted |
-| `isRecoveryRequired` | iOS needs an explicit foreground `resumeTracking()` |
+| `isRecoveryRequired` | iOS cannot resume recording until the user opens the app |
 | `isSetupComplete` | SDK configuration completed |
 | `sessionId`, `userId` | Current native identifiers |
 | `analysisResult`, `isAnalyzing` | Latest analysis event and request state |
@@ -429,9 +429,9 @@ Use `code` for stable machine branching and `message` for display. Runtime track
 
 | Category | Meaning |
 |---|---|
-| `terminal` | The native session is already gone |
+| `terminal` | Tracking has ended. Call `initAsleepConfig()` again before the next start |
 | `recordingDead` | Recording stopped but the native session remains open |
-| `recoveryRequired` | The live iOS session needs a foreground resume |
+| `recoveryRequired` | The iOS session is live and resumes when the app returns to the foreground |
 | `transient` | The native session survived the failure |
 | `unknown` | The failure is not classified; do not assume it is recoverable |
 

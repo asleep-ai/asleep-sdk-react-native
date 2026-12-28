@@ -371,7 +371,7 @@ const App = () => {
             {report.stat?.timeInBed
               ? `${Math.round(report.stat.timeInBed / 60)} minutes`
               : report.timeInBed
-                ? `${report.timeInBed} minutes`
+                ? `${Math.round(report.timeInBed / 60)} minutes`
                 : "N/A"}
           </Text>
           {report.timezone && <Text>Timezone: {report.timezone}</Text>}
@@ -467,7 +467,7 @@ const App = () => {
               </Text>
               <Text>State: {report.state || "N/A"}</Text>
               {report.timeInBed && (
-                <Text>Time in Bed: {report.timeInBed} minutes</Text>
+                <Text>Time in Bed: {Math.round(report.timeInBed / 60)} minutes</Text>
               )}
               {report.stat?.sleepIndex && (
                 <Text>Sleep Index: {report.stat.sleepIndex}</Text>
@@ -599,7 +599,7 @@ const App = () => {
                     <Text>End: {session.endTime}</Text>
                   )}
                   {session.timeInBed && (
-                    <Text>Time in Bed: {session.timeInBed} minutes</Text>
+                    <Text>Time in Bed: {Math.round(session.timeInBed / 60)} minutes</Text>
                   )}
                   {session.sleepEfficiency && (
                     <Text>Sleep Efficiency: {Math.round(session.sleepEfficiency * 100)}%</Text>

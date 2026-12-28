@@ -50,9 +50,11 @@ public class AsleepModule: Module {
 
         // JS validates that exactly one credential form is present: apiKey, or appId + appSecret,
         // and validates productInfo. A nil productInfo skips product registration.
-        Function("setup") { (credentials: SetupCredentialsRecord, baseUrl: String?, callbackUrl: String?, service: String?, enableODA: Bool?, productInfo: ProductInfoRecord?) in
+        // Settles from setupDidComplete/setupDidFail: tracking must not start earlier.
+        AsyncFunction("setup") { (credentials: SetupCredentialsRecord, baseUrl: String?, callbackUrl: String?, service: String?, enableODA: Bool?, productInfo: ProductInfoRecord?, promise: Promise) in
             guard !trackingStart.isPending, !Asleep.isSleepTrackingAlive() else {
-                throw Exception(name: "INVALID_STATE", description: "Recording is active", code: "INVALID_STATE")
+                promise.reject("INVALID_STATE", "Recording is active")
+                return
             }
             // setup() may switch credentials; drop the previous user config until the
             // next userDidJoin so per-user calls never run as the previous user.
@@ -61,11 +63,16 @@ public class AsleepModule: Module {
             var product: Asleep.ProductInfo?
             if let productInfo = productInfo {
                 guard let identifierType = Asleep.ProductIdentifierType(rawValue: productInfo.identifierType) else {
-                    throw Exception(name: "INVALID_ARGUMENT", description: "Unknown productInfo.identifierType: \(productInfo.identifierType)", code: "INVALID_ARGUMENT")
+                    promise.reject("INVALID_ARGUMENT", "Unknown productInfo.identifierType: \(productInfo.identifierType)")
+                    return
                 }
                 product = Asleep.ProductInfo(model: productInfo.model,
                                              identifierType: identifierType,
                                              identifierValue: productInfo.identifierValue)
+            }
+            guard let setupDelegate = SetupCallDelegate.begin(module: self, promise: promise) else {
+                promise.reject("OPERATION_IN_PROGRESS", "setup is already in progress")
+                return
             }
             Asleep.setLogger(self)
             if let appId = credentials.appId, let appSecret = credentials.appSecret {
@@ -76,7 +83,7 @@ public class AsleepModule: Module {
                             service: service,
                             enableODA: enableODA ?? false,
                             productInfo: product,
-                            delegate: self)
+                            delegate: setupDelegate)
             } else {
                 Asleep.setup(apiKey: credentials.apiKey ?? "",
                             baseUrl: URL(string: baseUrl ?? ""),
@@ -84,7 +91,7 @@ public class AsleepModule: Module {
                             service: service,
                             enableODA: enableODA ?? false,
                             productInfo: product,
-                            delegate: self)
+                            delegate: setupDelegate)
             }
         }
 
@@ -144,8 +151,10 @@ public class AsleepModule: Module {
         }
 
         AsyncFunction("startTracking") { (config: [String: Any]?, promise: Promise) in
-            guard let trackingManager = self.trackingManager else {
-                promise.reject("UNINITIALIZED_CONFIG", "Tracking manager not initialized")
+            // The manager outlives a failed setup or join and still holds the
+            // previous user's config, so it alone does not permit a start.
+            guard self.config != nil, let trackingManager = self.trackingManager else {
+                promise.reject("UNINITIALIZED_CONFIG", "AsleepConfig is not initialized")
                 return
             }
             guard !Asleep.isSleepTrackingAlive(), let id = trackingStart.begin(promise) else {
@@ -222,7 +231,7 @@ public class AsleepModule: Module {
                 return try report.asDictionary()
             } catch {
                 sendEvent("onDebugLog", ["message": "Error getting report: \(error)"])
-                throw error
+                throw reportRejection("REPORT_ERROR", error)
             }
         }
 
@@ -230,7 +239,12 @@ public class AsleepModule: Module {
             guard let reportManager = self.reportManager else {
                 throw NSError(domain: "AsleepModule", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reports not initialized"])
             }
-            let reportList = try await reportManager.reports(fromDate: fromDate, toDate: toDate, limit: 100)
+            let reportList: [Asleep.Model.SleepSession]
+            do {
+                reportList = try await reportManager.reports(fromDate: fromDate, toDate: toDate, limit: 100)
+            } catch {
+                throw reportRejection("GET_REPORT_LIST_FAILED", error)
+            }
             sendEvent("onDebugLog", ["message": "reportList: \(reportList)"])
             let dictionary: [[String: Any]] = reportList.map { $0.toDictionary() }
             return dictionary
@@ -241,7 +255,11 @@ public class AsleepModule: Module {
                 throw NSError(domain: "AsleepModule", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reports not initialized"])
             }
             sendEvent("onDebugLog", ["message": "deleteSession: \(sessionId)"])
-            try await reportManager.deleteReport(sessionId: sessionId)
+            do {
+                try await reportManager.deleteReport(sessionId: sessionId)
+            } catch {
+                throw reportRejection("DELETE_ERROR", error)
+            }
             sendEvent("onDebugLog", ["message": "deleteSession completed"])
         }
 
@@ -259,7 +277,7 @@ public class AsleepModule: Module {
                 return try averageReport.asDictionary()
             } catch {
                 sendEvent("onDebugLog", ["message": "Error getting average report: \(error)"])
-                throw error
+                throw reportRejection("AVERAGE_REPORT_ERROR", error)
             }
         }
 
@@ -399,6 +417,13 @@ private func sdkRejection(_ code: String, sdkCode: Int, message: String) -> Exce
     return Exception(name: encoded, description: message, code: encoded)
 }
 
+// Report failures use the same codes as Android. Errors from outside the SDK
+// have no documented code and pass through.
+private func reportRejection(_ code: String, _ error: Error) -> Error {
+    guard let error = error as? Asleep.AsleepError else { return error }
+    return sdkRejection(code, sdkCode: error.errorCode.code, message: sdkMessage(error))
+}
+
 struct SetupCredentialsRecord: Record {
     @Field var apiKey: String?
     @Field var appId: String?
@@ -420,23 +445,61 @@ struct UserMetadataRecord: Record {
     @Field var weight: Double?
 }
 
-extension AsleepModule: AsleepSetupDelegate {
-    public func setupDidComplete() {
-        sendEvent("onSetupDidComplete", [:])
+/// The SDK delegate for one setup call. The SDK ignores a setup that overlaps
+/// another one, without a callback, so the active call is tracked for the whole
+/// process: a JS reload must not leave the next setup waiting forever.
+private final class SetupCallDelegate: AsleepSetupDelegate {
+    private static let lock = NSLock()
+    private static var active: SetupCallDelegate?
+
+    private weak var module: AsleepModule?
+    private let promise: Promise
+
+    private init(module: AsleepModule, promise: Promise) {
+        self.module = module
+        self.promise = promise
     }
 
-    public func setupDidFail(error: Asleep.AsleepError) {
-        sendEvent("onSetupDidFail", [
+    static func begin(module: AsleepModule, promise: Promise) -> SetupCallDelegate? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active == nil else { return nil }
+        let call = SetupCallDelegate(module: module, promise: promise)
+        active = call
+        return call
+    }
+
+    private func finish() -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        guard Self.active === self else { return false }
+        Self.active = nil
+        return true
+    }
+
+    func setupDidComplete() {
+        guard finish() else { return }
+        module?.sendEvent("onSetupDidComplete", [:])
+        promise.resolve(nil)
+    }
+
+    func setupDidFail(error: Asleep.AsleepError) {
+        guard finish() else { return }
+        module?.sendEvent("onSetupDidFail", [
             "error": error.localizedDescription,
             "caseName": String(describing: error),
             "code": (error as NSError).code,
             "sdkCode": error.errorCode.code
         ])
+        promise.reject(sdkRejection("SETUP_FAILED", sdkCode: error.errorCode.code, message: sdkMessage(error)))
     }
 
-    public func setupInProgress(progress: Int) {
-        sendEvent("onSetupInProgress", ["progress": progress])
+    func setupInProgress(progress: Int) {
+        module?.sendEvent("onSetupInProgress", ["progress": progress])
     }
+}
+
+extension AsleepModule {
     private func saveUserMetadata(_ metadata: UserMetadataRecord) async throws {
         guard let config = self.config else {
             throw Exception(name: "MISSING_PREREQUISITE", description: "AsleepConfig is not initialized", code: "MISSING_PREREQUISITE")
@@ -657,7 +720,7 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
             errorInfo["message"] = "Audio recording could not be initialized and the recording engine has been torn down. resumeTracking() will not help; the session must be stopped and restarted."
         case .cannotActivateInBackground:
             errorInfo["code"] = "CANNOT_ACTIVATE_IN_BACKGROUND"
-            errorInfo["message"] = "Recording could not resume in background. The SDK retries when the app becomes active; call resumeTracking() in foreground if uploads do not resume."
+            errorInfo["message"] = "Recording could not resume in background. The SDK resumes by itself when the app returns to the foreground; ask the user to open the app."
         default:
             errorInfo["code"] = "UNKNOWN_ERROR"
             errorInfo["caseName"] = String(describing: error)

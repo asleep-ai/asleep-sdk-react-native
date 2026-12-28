@@ -32,7 +32,8 @@ const TERMINAL_TRACKING_ERROR_CODES = new Set<string>(["UPLOAD_TRACKING_TERMINAT
 // iOS stops recording but leaves the native session open; stopTracking() closes it.
 const RECORDING_DEAD_ERROR_CODES = new Set<string>(["AUDIO_INITIALIZATION_FAILED", "INTERRUPTION_RECOVERY_FAILED"]);
 
-// iOS 3.2.0 needs an explicit foreground resume after this failure.
+// The iOS SDK resumes by itself once the app is in the foreground. Until an
+// upload proves it, the recording is not running.
 const RECOVERY_REQUIRED_ERROR_CODES = new Set<string>(["CANNOT_ACTIVATE_IN_BACKGROUND"]);
 
 // The first 13 codes are the Android SDK 3.3.x session-teardown set; keep them
@@ -47,6 +48,13 @@ const TERMINAL_TRACKING_SDK_CODES = new Set<number>([
 
 // The native session survives these exhausted upload attempts.
 const TRANSIENT_TRACKING_SDK_CODES = new Set<number>([23000, 23500]);
+
+// Input reads as zero (11005) until sound returns (11006). Tracking continues.
+const AUDIO_SILENCED = 11005;
+const AUDIO_UNSILENCED = 11006;
+
+const INSUFFICIENT_STORAGE = 11008;
+const isCloseFailure = (sdkCode: unknown) => typeof sdkCode === "number" && sdkCode >= 24000 && sdkCode < 25000;
 
 export interface InternalAsleepState {
   setupStatus: SetupStatus;
@@ -439,6 +447,13 @@ const normalizeReport = (report: any, sessionId: string): AsleepReport => {
 let pendingStart: Promise<void> | undefined;
 let stopping = false;
 let restoring = false;
+// setup() and initAsleepConfig() share setupStatus. A host may start the join
+// from onSetupDidComplete, or retry from onSetupDidFail, before the setup promise
+// settles. Only the latest call may then change the status, and setup events
+// never change it during a join.
+let configCall = 0;
+let joining = false;
+const setupEvent = (setupStatus: SetupStatus): Partial<InternalAsleepState> => (joining ? {} : { setupStatus });
 let recordingGeneration = 0;
 let previousSessionId: string | null = null;
 // Recorder absence is actionable, but does not prove a successful server close.
@@ -464,6 +479,8 @@ export const asleepActions: AsleepActions = {
 
     const errorBefore = state.error;
     addLog("[setup] Start");
+    const call = ++configCall;
+    const setupResult = (setupStatus: SetupStatus) => (call === configCall ? { setupStatus } : {});
     // setup() reconfigures the SDK (possibly with other credentials), so the
     // previous user config is no longer valid until initAsleepConfig() resolves.
     useAsleepStore.setState({ setupStatus: "inProgress", isUserConfigReady: false });
@@ -479,14 +496,14 @@ export const asleepActions: AsleepActions = {
         productInfo,
       );
       useAsleepStore.setState({
-        setupStatus: "complete",
+        ...setupResult("complete"),
         isODAEnabled: config.enableODA || false,
         isInitialized: true,
       });
       clearErrorIfUnchanged(errorBefore);
       addLog(`[setup] Success - ODA enabled: ${config.enableODA || false}`);
     } catch (error) {
-      return guardedFailure(error, "SETUP_FAILED", errorBefore, { setupStatus: "idle" });
+      return guardedFailure(error, "SETUP_FAILED", errorBefore, setupResult("idle"));
     }
   },
 
@@ -503,6 +520,8 @@ export const asleepActions: AsleepActions = {
     }
     const errorBefore = state.error;
     addLog("[initAsleepConfig] Start");
+    configCall++;
+    joining = true;
     useAsleepStore.setState({ setupStatus: "inProgress", isUserConfigReady: false });
     try {
       const result = await AsleepModule.initAsleepConfig(
@@ -527,6 +546,8 @@ export const asleepActions: AsleepActions = {
         setupStatus: "idle",
         isUserConfigReady: false,
       });
+    } finally {
+      joining = false;
     }
   },
 
@@ -1017,6 +1038,12 @@ const transitionForEvent = (
         log: `[onTrackingClosed] sessionId: ${payload.sessionId}`,
       };
     case "onTrackingFailed": {
+      if (payload?.sdkCode === AUDIO_UNSILENCED) {
+        return {
+          partial: state.error?.sdkCode === AUDIO_SILENCED ? { error: null } : {},
+          log: "[onTrackingFailed] sound returned",
+        };
+      }
       const recordingDead = !!payload && RECORDING_DEAD_ERROR_CODES.has(payload.code);
       const recoveryRequired = !!payload && RECOVERY_REQUIRED_ERROR_CODES.has(payload.code);
       const terminal =
@@ -1024,7 +1051,8 @@ const transitionForEvent = (
         !recordingDead &&
         !recoveryRequired &&
         (TERMINAL_TRACKING_ERROR_CODES.has(payload.code) || TERMINAL_TRACKING_SDK_CODES.has(payload.sdkCode));
-      const transient = !!payload && TRANSIENT_TRACKING_SDK_CODES.has(payload.sdkCode);
+      const transient =
+        !!payload && (TRANSIENT_TRACKING_SDK_CODES.has(payload.sdkCode) || payload.sdkCode === AUDIO_SILENCED);
       const category: AsleepErrorCategory = recordingDead
         ? "recordingDead"
         : recoveryRequired
@@ -1040,6 +1068,14 @@ const transitionForEvent = (
         caseName: typeof payload?.caseName === "string" ? payload.caseName : undefined,
       });
 
+      const isIos = Platform.OS === "ios";
+      // iOS 3.3.3 closes the session after running out of storage while
+      // tracking, and reports the outcome separately. A start that failed on
+      // storage has no session; a created one has its ID before the promise settles.
+      const hasSession = state.trackingStatus !== "idle" && (!pendingStart || state.sessionId !== null);
+      if (isIos && payload?.sdkCode === INSUFFICIENT_STORAGE && hasSession) {
+        return { partial: { error, isAnalyzing: false }, log: `[onTrackingError] error: ${error.message}` };
+      }
       if (terminal) {
         return {
           partial: {
@@ -1049,7 +1085,9 @@ const transitionForEvent = (
             error,
             trackingStatus: "idle",
             isAnalyzing: false,
-            didClose: true,
+            // On iOS a failed close request never reaches didClose. Android
+            // documents onFinish for the same codes.
+            didClose: !(isIos && isCloseFailure(payload.sdkCode)),
             trackingStartTime: null,
           },
           log: `[onTrackingError] error: ${error.message}`,
@@ -1100,14 +1138,14 @@ const transitionForEvent = (
     case "onDebugLog":
       return { partial: {}, log: `[onDebugLog] message: ${payload.message}` };
     case "onSetupDidComplete":
-      return { partial: { setupStatus: "complete" }, log: "[onSetupDidComplete]" };
+      return { partial: setupEvent("complete"), log: "[onSetupDidComplete]" };
     case "onSetupDidFail":
       return {
-        partial: { error: normalizeError(payload, "SETUP_FAILED"), setupStatus: "idle" },
+        partial: { error: normalizeError(payload, "SETUP_FAILED"), ...setupEvent("idle") },
         log: `[onSetupDidFail] error: ${payload?.message ?? payload?.error ?? "Unknown error"}`,
       };
     case "onSetupInProgress":
-      return { partial: { setupStatus: "inProgress" }, log: `[onSetupInProgress] progress: ${payload.progress}%` };
+      return { partial: setupEvent("inProgress"), log: `[onSetupInProgress] progress: ${payload.progress}%` };
     case "onAnalysisResult": {
       // Android SDK 3.2.x emits snake_case while iOS emits camelCase.
       const analysisResult = convertKeysToCamelCase(payload);
@@ -1130,9 +1168,10 @@ const applyEvent = (eventType: EventName, payload: unknown) => {
     recordingGeneration++;
     pendingClose?.resolve();
   }
-  if (eventType === "onTrackingFailed" && transition.partial.error?.category === "terminal") {
+  const { error, trackingStatus } = transition.partial;
+  if (eventType === "onTrackingFailed" && error?.category === "terminal" && trackingStatus === "idle") {
     recordingGeneration++;
-    pendingClose?.reject(transition.partial.error);
+    pendingClose?.reject(error);
   }
   useAsleepStore.setState({ ...transition.partial, ...logPartial(transition.log, state) });
   if (transition.requestAnalysis) {
