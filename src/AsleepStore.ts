@@ -439,6 +439,7 @@ const normalizeReport = (report: any, sessionId: string): AsleepReport => {
 let pendingStart: Promise<void> | undefined;
 let stopping = false;
 let restoring = false;
+let recordingGeneration = 0;
 let previousSessionId: string | null = null;
 // Recorder absence is actionable, but does not prove a successful server close.
 const inactiveRecording = {
@@ -534,11 +535,18 @@ export const asleepActions: AsleepActions = {
       return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Tracking transition is already pending."));
     }
     restoring = true;
+    const generation = recordingGeneration;
     const errorBefore = useAsleepStore.getState().error;
     addLog("[checkAndRestoreTracking] Start");
     try {
       const isAlive = await AsleepModule.isSleepTrackingAlive();
-      const connected = isAlive && !stopping && (Platform.OS === "ios" || (await AsleepModule.connectSleepTracking()));
+      // A complete stop can fit inside either await. Checking only the current
+      // stopping flag would then republish the old recorder as active.
+      if (generation !== recordingGeneration)
+        return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
+      const connected = isAlive && (Platform.OS === "ios" || (await AsleepModule.connectSleepTracking()));
+      if (generation !== recordingGeneration)
+        return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
       useAsleepStore.setState({
         hasCheckedStatus: true,
         ...(!isAlive && !stopping && useAsleepStore.getState().trackingStatus !== "idle" ? inactiveRecording : {}),
@@ -668,6 +676,7 @@ export const asleepActions: AsleepActions = {
     if (stopping) return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Stop is already pending."));
     const errorBefore = useAsleepStore.getState().error;
     stopping = true;
+    recordingGeneration++;
     const release = initializeAsleepListeners();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1114,8 +1123,12 @@ const applyEvent = (eventType: EventName, payload: unknown) => {
     if (id && (state.sessionId ? id !== state.sessionId : id === previousSessionId)) return;
   }
   const transition = transitionForEvent(eventType, payload, state);
-  if (eventType === "onTrackingClosed") pendingClose?.resolve();
+  if (eventType === "onTrackingClosed") {
+    recordingGeneration++;
+    pendingClose?.resolve();
+  }
   if (eventType === "onTrackingFailed" && transition.partial.error?.category === "terminal") {
+    recordingGeneration++;
     pendingClose?.reject(transition.partial.error);
   }
   useAsleepStore.setState({ ...transition.partial, ...logPartial(transition.log, state) });

@@ -138,6 +138,8 @@ Android SDK 3.3.2 also declares `ACCESS_NETWORK_STATE` for network-type logging.
 
 ## Quick Start
 
+Await `startTracking()` for native creation (Android `onStart`, iOS `didCreate`). The UI can show tracking while the request is pending. Handle microphone denial, start failures and a 60-second confirmation timeout. A stop requested while starting waits for creation.
+
 The required startup order is:
 
 ```text
@@ -241,7 +243,7 @@ Call `requestRequiredPermissions()` from a user-driven interaction. `startTracki
 
 Persist any newly issued `userId` for the account. Await `initAsleepConfig()` rather than the join event because restoration can resolve without emitting it. If initialization was deferred, run it after close before starting again. A concurrent init rejects with `OPERATION_IN_PROGRESS`.
 
-`stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending Android start and up to two seconds for a final liveness probe.
+`stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending start and up to two seconds for a final liveness probe.
 
 The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session.
 

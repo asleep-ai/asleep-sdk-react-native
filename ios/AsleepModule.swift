@@ -1,6 +1,8 @@
 import ExpoModulesCore
 import AsleepSDK
 
+private let trackingStart = TrackingStartGate<Promise>()
+
 public class AsleepModule: Module {
     private var trackingManager: Asleep.SleepTrackingManager? {
         TrackingBridge.shared.manager(for: self)
@@ -49,7 +51,7 @@ public class AsleepModule: Module {
         // JS validates that exactly one credential form is present: apiKey, or appId + appSecret,
         // and validates productInfo. A nil productInfo skips product registration.
         Function("setup") { (credentials: SetupCredentialsRecord, baseUrl: String?, callbackUrl: String?, service: String?, enableODA: Bool?, productInfo: ProductInfoRecord?) in
-            guard !Asleep.isSleepTrackingAlive() else {
+            guard !trackingStart.isPending, !Asleep.isSleepTrackingAlive() else {
                 throw Exception(name: "INVALID_STATE", description: "Recording is active", code: "INVALID_STATE")
             }
             // setup() may switch credentials; drop the previous user config until the
@@ -90,7 +92,7 @@ public class AsleepModule: Module {
         // when it fails or the SDK never answers, matching Android. A call while
         // another is still unsettled rejects without touching it.
         AsyncFunction("initAsleepConfig") { (apiKey: String?, appId: String?, appSecret: String?, userId: String?, baseUrl: String?, callbackUrl: String?, promise: Promise) in
-            guard !Asleep.isSleepTrackingAlive() else {
+            guard !trackingStart.isPending, !Asleep.isSleepTrackingAlive() else {
                 promise.reject("INVALID_STATE", "Cannot join while a recording is active")
                 return
             }
@@ -141,9 +143,14 @@ public class AsleepModule: Module {
             return self.trackingManager != nil && Asleep.isSleepTrackingAlive()
         }
 
-        AsyncFunction("startTracking") { (config: [String: Any]?) -> Void in
+        AsyncFunction("startTracking") { (config: [String: Any]?, promise: Promise) in
             guard let trackingManager = self.trackingManager else {
-                throw NSError(domain: "AsleepModule", code: 1, userInfo: [NSLocalizedDescriptionKey: "Tracking manager not initialized"])
+                promise.reject("UNINITIALIZED_CONFIG", "Tracking manager not initialized")
+                return
+            }
+            guard !Asleep.isSleepTrackingAlive(), let id = trackingStart.begin(promise) else {
+                promise.reject("OPERATION_IN_PROGRESS", "Tracking is already active")
+                return
             }
 
             var additionalOptions: AVAudioSession.CategoryOptions = []
@@ -165,12 +172,22 @@ public class AsleepModule: Module {
                 }
             }
 
+            // didCreate and the timeout run on main. In 3.3.3 a stop during
+            // startup is deferred until creation (TrackingOrchestrator.swift:292).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                let alive = Asleep.isSleepTrackingAlive()
+                guard let call = trackingStart.expire(id, stopRequested: alive) else { return }
+                // A failed create can leave the recorder running without a session.
+                trackingManager.stopTracking()
+                call.reject("START_TRACKING_FAILED", "No start confirmation within 60 seconds")
+            }
             trackingManager.startTracking(additionalAudioSessionOptions: additionalOptions)
         }
 
         // Range bounds are epoch milliseconds; JS validates start < end before calling.
         AsyncFunction("stopTracking") { (analysisStartMs: Double?, analysisEndMs: Double?) -> Void in
             guard Asleep.isSleepTrackingAlive() else {
+                self.trackingManager?.stopTracking()
                 throw Exception(name: "TRACKING_INACTIVE", description: "No active recording", code: "TRACKING_INACTIVE")
             }
             guard let trackingManager = self.trackingManager else {
@@ -655,10 +672,42 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
         errorInfo["sdkCode"] = error.errorCode.code
 
         sendEvent("onTrackingFailed", errorInfo)
+        // Late upload or analysis errors do not reject a new start.
+        let code = error.errorCode.code
+        if let failed = trackingStart.failedCreation(code: code) {
+            failed.pending.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
+            cleanUpFailedCreation(failed.id, manager: currentManager)
+            return
+        }
+        switch code {
+        case 10000...10002, 11001...11003, 11008, 11010, 11403, 11404, 11500, 22000...22999:
+            trackingStart.finish()?.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
+        default:
+            break
+        }
+    }
+
+    // didFail runs before start unwinds. A stop during that interval is
+    // deferred and dropped if no session opened (TrackingOrchestrator:295).
+    private func cleanUpFailedCreation(_ id: UUID, manager: Asleep.SleepTrackingManager?, probes: Int = 100) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            let done = trackingStart.cleanUp(id, alive: Asleep.isSleepTrackingAlive(), lastProbe: probes == 1) {
+                manager?.stopTracking()
+            }
+            if !done { self.cleanUpFailedCreation(id, manager: manager, probes: probes - 1) }
+        }
     }
 
     func didCreate() {
-        attemptGetSessionId(retriesLeft: 5, retryInterval: 1.0)
+        switch trackingStart.created() {
+        case .started(let call):
+            attemptGetSessionId(retriesLeft: 5, retryInterval: 1.0)
+            call.resolve(nil)
+        case .cancel:
+            currentManager?.stopTracking()
+        case .ignore:
+            break
+        }
     }
 
     private func attemptGetSessionId(retriesLeft: Int, retryInterval: TimeInterval) {
@@ -695,6 +744,7 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
 
     func micPermissionWasDenied() {
         sendEvent("onMicPermissionDenied", [:])
+        trackingStart.finish()?.reject("PERMISSION_DENIED", "Microphone permission was denied")
     }
 
     func analysing(session: Asleep.Model.Session) {

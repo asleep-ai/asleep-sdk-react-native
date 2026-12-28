@@ -237,7 +237,9 @@ export function SleepTracker({ userId }: { userId?: string }) {
 
 새로 발급된 `userId`는 계정별로 저장하세요. 복원 시에는 가입 이벤트가 없으므로 `initAsleepConfig()`의 Promise를 기다리세요. 초기화를 미뤘다면 측정 종료 후 다음 시작 전에 초기화하세요.
 
-`stopTracking()`은 네이티브 종료 이벤트를 기다립니다. 종료 오류가 발생하거나 60초 동안 확인되지 않으면 실패합니다. Android 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 네이티브 상태를 다시 확인하세요.
+`startTracking()`은 Android의 `onStart` 또는 iOS의 `didCreate`까지 기다립니다. 마이크 권한 거부, 시작 실패, 60초 내 미응답을 처리하세요. 시작 중 종료를 요청하면 먼저 생성 결과를 기다립니다.
+
+`stopTracking()`은 네이티브 종료 이벤트를 기다립니다. 종료 오류가 발생하거나 60초 동안 확인되지 않으면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 네이티브 상태를 다시 확인하세요.
 
 `recordingDead`도 예외입니다. `isTracking`은 `false`지만 native session은 열려 있으므로 새 측정을 시작하기 전에 `stopTracking()`을 호출해야 합니다.
 
@@ -324,7 +326,7 @@ await asleep.stopTracking({
 });
 ```
 
-`start`는 `end`보다 최소 1초(초 단위 기준) 앞서야 하고 둘 다 유효한 `Date`여야 합니다. 그렇지 않으면 native 호출 전에 `INVALID_ARGUMENT`로 reject됩니다. 옵션 없이 호출한 `stopTracking()`의 동작은 기존과 같습니다. 서버가 받아들이지 않는 구간은 별도 통지 없이 무시되고 session 전체가 분석될 수 있습니다. session은 정상 종료되며 앱은 구간이 버려졌다는 신호를 받지 못하므로, 구간이 중요하다면 `getReport()`로 결과를 확인하세요. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`는 분석된 데이터가 없는 session(`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`)을 만든다는 것을 실기기에서 확인했으므로, 추적 시작 이후임이 확실한 시각을 `start`로 쓰세요.
+`start`는 `end`보다 최소 1초(초 단위 기준) 앞서야 하고 둘 다 유효한 `Date`여야 합니다. 그렇지 않으면 native 호출 전에 `INVALID_ARGUMENT`로 reject됩니다. 옵션을 생략하면 전체 세션을 분석합니다. 서버가 받아들이지 않는 구간은 별도 통지 없이 무시되고 session 전체가 분석될 수 있습니다. session은 정상 종료되며 앱은 구간이 버려졌다는 신호를 받지 못하므로, 구간이 중요하다면 `getReport()`로 결과를 확인하세요. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`는 분석된 데이터가 없는 session(`missing_data_ratio` 1.0, `TOO_MANY_DEFECTS_IN_SLEEP_STAGES`)을 만든다는 것을 실기기에서 확인했으므로, 추적 시작 이후임이 확실한 시각을 `start`로 쓰세요.
 
 ### 재분석
 

@@ -252,7 +252,9 @@ async function handleTrackingPress() {
 
 녹음 일부만 분석하려면 `stopTracking({ analysisRange: { start, end } })`를 전달합니다. 두 경계가 모두 유효한 `Date`이고 `start`가 `end`보다 최소 1초(초 단위 기준) 앞서지 않으면 wrapper가 native 호출 전에 `INVALID_ARGUMENT`로 reject합니다. 이 검사가 없으면 native SDK는 구간을 버리고 종료 Promise가 resolve된 뒤에야 실패를 알립니다. 나머지 종료 흐름과 상태 처리는 일반 종료와 같습니다. 검사를 통과한 구간도 서버가 무시할 수 있으며, 그 경우 앱에 통지 없이 session 전체가 분석됩니다. 구간은 측정된 session 안에 있어야 합니다. native session 시작보다 앞선 `start`를 보내면 분석된 데이터가 없는 session(`missing_data_ratio` 1.0)이 되고 이후 `reanalyze()`도 30410으로 실패하는 것을 실기기에서 확인했습니다. `startTracking()`이 끝나기 전에 앱이 기록한 시각을 `start`로 쓰지 마세요. 어떤 구간을 보낼지(예: 사용자가 확인한 취침 시각부터)는 앱 정책입니다.
 
-종료 콜백이 60초 내에 오지 않거나 종료 오류가 발생하면 실패합니다. Android 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 상태를 재확인하세요. 정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
+`startTracking()`은 Android의 `onStart` 또는 iOS의 `didCreate`까지 기다립니다. 마이크 권한 거부, 시작 실패, 60초 내 미응답을 처리하세요. 시작 중 종료를 요청하면 먼저 생성 결과를 기다립니다.
+
+종료 콜백이 60초 내에 오지 않거나 종료 오류가 발생하면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 상태를 재확인하세요. 정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
 
 버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
 

@@ -705,6 +705,31 @@ describe("tracking transitions", () => {
     expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true, sessionId: "live" });
   });
 
+  it.each(["stop", "closed", "terminal"])(
+    "does not resurrect a recorder after %s during Android reconnect",
+    async (ending) => {
+      setMockPlatform({ OS: "android", Version: 34 });
+      resetState({ trackingStatus: "tracking", sessionId: "current", hasCheckedStatus: true });
+      mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+      let complete!: (connected: boolean) => void;
+      mockModule.connectSleepTracking.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          complete = resolve;
+        }),
+      );
+      const restore = asleepActions.checkAndRestoreTracking();
+      await Promise.resolve();
+      expect(mockModule.connectSleepTracking).toHaveBeenCalledTimes(1);
+      const stop = ending === "stop" ? asleepActions.stopTracking() : undefined;
+      if (ending === "terminal") mockEmitter.__emit("onTrackingFailed", { sdkCode: 23499 });
+      else mockEmitter.__emit("onTrackingClosed", { sessionId: "current" });
+      await stop;
+      complete(true);
+      await expect(restore).resolves.toEqual({ hasActiveSession: false });
+      expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true, sessionId: "current" });
+    },
+  );
+
   it("treats a confirmed prior close as idempotent", async () => {
     resetState({ didClose: true, sessionId: "closed" });
     await asleepActions.stopTracking();
@@ -783,8 +808,19 @@ describe("tracking transitions", () => {
     }
   });
 
-  it("waits for an Android start before issuing one stop", async () => {
-    setMockPlatform({ OS: "android", Version: 34 });
+  it("does not issue stop after iOS rejects a pending start on mic denial", async () => {
+    resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
+    mockModule.startTracking.mockRejectedValueOnce({ code: "PERMISSION_DENIED" });
+    const start = asleepActions.startTracking();
+    const stop = asleepActions.stopTracking();
+    await expect(start).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    await expect(stop).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(mockModule.stopTracking).not.toHaveBeenCalled();
+    expect(useAsleepStore.getState().trackingStatus).toBe("idle");
+  });
+
+  it.each(["android", "ios"] as const)("waits for a %s start before issuing one stop", async (OS) => {
+    setMockPlatform({ OS, Version: 34 });
     resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
     let resolve!: () => void;
     mockModule.startTracking.mockReturnValueOnce(

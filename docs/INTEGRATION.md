@@ -8,7 +8,9 @@ The examples use service-based sleep tracking through `initAsleepConfig()`. ODA 
 
 ## Integration flow
 
-Await `stopTracking()` before clearing recovery metadata. A bridge acknowledgement does not complete the action. It waits for a close event, rejects on terminal failure and times out after 60 seconds without confirmation. A negative liveness probe yields `TRACKING_INACTIVE` and clears active state without asserting a successful close. A failed or inconclusive probe yields `STOP_TRACKING_FAILED`. A stop during Android startup can also wait up to 60 seconds for that start before issuing stop. Allow up to two additional seconds for the final liveness probe.
+Await `startTracking()` for native creation (Android `onStart`, iOS `didCreate`). The UI can show tracking while the request is pending. Handle microphone denial, start failures and a 60-second confirmation timeout. A stop requested while starting waits for creation.
+
+Await `stopTracking()` before clearing recovery metadata. A bridge acknowledgement does not complete the action. It waits for a close event, rejects on terminal failure and times out after 60 seconds without confirmation. A negative liveness probe yields `TRACKING_INACTIVE` and clears active state without asserting a successful close. A failed or inconclusive probe yields `STOP_TRACKING_FAILED`. A stop during startup can also wait up to 60 seconds for that start before issuing stop. Allow up to two additional seconds for the final liveness probe.
 
 ```mermaid
 flowchart LR
