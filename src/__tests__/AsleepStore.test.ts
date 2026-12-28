@@ -705,11 +705,24 @@ describe("tracking transitions", () => {
     expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true, sessionId: "live" });
   });
 
+  it("satisfies the first status check even if a close overtakes the liveness probe", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    resetState({ trackingStatus: "tracking", sessionId: "current", hasCheckedBatteryOptimization: true });
+    mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+    const restore = asleepActions.checkAndRestoreTracking();
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "current" });
+    await expect(restore).resolves.toEqual({ hasActiveSession: false });
+    expect(mockModule.connectSleepTracking).not.toHaveBeenCalled();
+    expect(useAsleepStore.getState()).toMatchObject({ hasCheckedStatus: true, didClose: true });
+    await asleepActions.startTracking();
+    expect(mockModule.startTracking).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["stop", "closed", "terminal"])(
     "does not resurrect a recorder after %s during Android reconnect",
     async (ending) => {
       setMockPlatform({ OS: "android", Version: 34 });
-      resetState({ trackingStatus: "tracking", sessionId: "current", hasCheckedStatus: true });
+      resetState({ trackingStatus: "tracking", sessionId: "current" });
       mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
       let complete!: (connected: boolean) => void;
       mockModule.connectSleepTracking.mockReturnValueOnce(
@@ -726,7 +739,12 @@ describe("tracking transitions", () => {
       await stop;
       complete(true);
       await expect(restore).resolves.toEqual({ hasActiveSession: false });
-      expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true, sessionId: "current" });
+      expect(useAsleepStore.getState()).toMatchObject({
+        hasCheckedStatus: true,
+        trackingStatus: "idle",
+        didClose: true,
+        sessionId: "current",
+      });
     },
   );
 

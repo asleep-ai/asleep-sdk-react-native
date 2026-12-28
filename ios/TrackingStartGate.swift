@@ -61,7 +61,13 @@ final class TrackingStartGate<Pending> {
             return true
         }
         if alive {
-            if lastProbe { cleanup = nil }
+            if lastProbe {
+                // Liveness alone also includes stopping or an unrelated session.
+                // Cancel only a creation delivered to this delegate before the
+                // next accepted start, which resets this reservation in begin().
+                cleanup = nil
+                cancelLateCreation = true
+            }
             lock.unlock()
             return lastProbe
         }
@@ -86,7 +92,10 @@ final class TrackingStartGate<Pending> {
             request = nil
             return .started(active.pending)
         }
-        if cancelLateCreation {
+        if cleanup != nil || cancelLateCreation {
+            // The failed start still owns this creation. Retire its queued
+            // probe so it cannot stop a subsequent recording.
+            cleanup = nil
             cancelLateCreation = false
             return .cancel
         }

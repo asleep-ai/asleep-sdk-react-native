@@ -542,11 +542,14 @@ export const asleepActions: AsleepActions = {
       const isAlive = await AsleepModule.isSleepTrackingAlive();
       // A complete stop can fit inside either await. Checking only the current
       // stopping flag would then republish the old recorder as active.
-      if (generation !== recordingGeneration)
+      const connected =
+        generation === recordingGeneration &&
+        isAlive &&
+        (Platform.OS === "ios" || (await AsleepModule.connectSleepTracking()));
+      if (generation !== recordingGeneration) {
+        useAsleepStore.setState({ hasCheckedStatus: true });
         return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
-      const connected = isAlive && (Platform.OS === "ios" || (await AsleepModule.connectSleepTracking()));
-      if (generation !== recordingGeneration)
-        return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
+      }
       useAsleepStore.setState({
         hasCheckedStatus: true,
         ...(!isAlive && !stopping && useAsleepStore.getState().trackingStatus !== "idle" ? inactiveRecording : {}),

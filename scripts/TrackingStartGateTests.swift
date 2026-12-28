@@ -43,10 +43,24 @@ enum TrackingStartGateTests {
             precondition(stops == 1 && gate.finish() == 42)
         }
 
+        let lateCreate = gate.begin(9)!
+        precondition(gate.failedCreation(code: 12001)?.pending == 9)
+        guard case .cancel = gate.created() else { fatalError("Failed creation left a recorder active") }
+        precondition(gate.cleanUp(lateCreate, alive: false, lastProbe: false) { fatalError("Duplicate cleanup") })
+        guard case .ignore = gate.created() else { fatalError("Duplicate late creation") }
+
         let busy = gate.begin(10)!
         precondition(gate.failedCreation(code: 12000)?.pending == 10)
         precondition(gate.cleanUp(busy, alive: true, lastProbe: true) { fatalError("Stopped a live session") })
         precondition(!gate.isPending)
+        guard case .cancel = gate.created() else { fatalError("Creation after final probe left running") }
+
+        let expired = gate.begin(11)!
+        precondition(gate.failedCreation(code: 21000)?.pending == 11)
+        precondition(gate.cleanUp(expired, alive: true, lastProbe: true) { fatalError("Unverified owner") })
+        precondition(gate.begin(12) != nil)
+        guard case .started(12) = gate.created() else { fatalError("Cancelled a new session") }
+        precondition(gate.cleanUp(expired, alive: false, lastProbe: true) { fatalError("Stopped a new session") })
 
         DispatchQueue.concurrentPerform(iterations: 100) { _ in
             let gate = TrackingStartGate<Int>()
