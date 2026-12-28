@@ -159,24 +159,38 @@ export function SleepTracker({ userId }: { userId?: string }) {
     stopTracking,
   } = useAsleep();
   const [isReady, setIsReady] = useState(false);
+  const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
+
+  const shouldStop =
+    isTracking || error?.category === "recordingDead";
+
+  const [deferred, setDeferred] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
+    if (deferred && shouldStop) return;
     if (hasBootstrapped.current) return;
     hasBootstrapped.current = true;
 
-    void (async () => {
-      try {
-        const { hasActiveSession } = await checkAndRestoreTracking();
-        if (hasActiveSession && (Platform.OS === "ios" || !userId)) return;
-        await initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
-
-        await checkBatteryOptimization();
-        setIsReady(true);
-      } catch {
-        // `error`에도 같은 AsleepError가 반영됩니다.
+    async function bootstrap() {
+      const { hasActiveSession } = await checkAndRestoreTracking();
+      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
+        hasBootstrapped.current = false;
+        setDeferred(true);
+        return;
       }
-    })();
+      await initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
+      await checkBatteryOptimization();
+      setIsReady(true);
+    }
+
+    void bootstrap().catch((cause: unknown) => {
+      setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
+    });
   }, [
+    deferred,
+    shouldStop,
+    retry,
     userId,
     checkAndRestoreTracking,
     initAsleepConfig,
@@ -218,12 +232,20 @@ export function SleepTracker({ userId }: { userId?: string }) {
     }
   };
 
-  const shouldStop =
-    isTracking || error?.category === "recordingDead";
-
   return (
     <View>
       <Text>상태: {status}</Text>
+      {bootstrapMessage ? <Text>{bootstrapMessage}</Text> : null}
+      {bootstrapMessage && !shouldStop ? (
+        <Button
+          title="초기화 다시 시도"
+          onPress={() => {
+            setBootstrapMessage(null);
+            hasBootstrapped.current = false;
+            setRetry((value) => value + 1);
+          }}
+        />
+      ) : null}
       {error ? <Text>{error.message}</Text> : null}
       <Button
         title={shouldStop ? "측정 종료" : "측정 시작"}

@@ -771,6 +771,29 @@ describe("tracking transitions", () => {
     expect(useAsleepStore.getState()).toMatchObject({ didClose: true, sessionId: "new" });
   });
 
+  it("preserves a classified event when stop later rejects TRACKING_INACTIVE", async () => {
+    resetState({ trackingStatus: "tracking", sessionId: "live", isAnalyzing: true });
+    let rejectStop!: (error: Error) => void;
+    mockModule.stopTracking.mockReturnValueOnce(
+      new Promise<void>((_, reject) => {
+        rejectStop = reject;
+      }),
+    );
+    const stop = asleepActions.stopTracking();
+    mockEmitter.__emit("onTrackingFailed", { code: "AUDIO_INITIALIZATION_FAILED", sdkCode: 11003 });
+    const classified = useAsleepStore.getState().error;
+    expect(classified?.category).toBe("recordingDead");
+    rejectStop(Object.assign(new Error("No recorder"), { code: "TRACKING_INACTIVE" }));
+    await expect(stop).rejects.toBe(classified);
+    expect(useAsleepStore.getState().error).toBe(classified);
+    expect(useAsleepStore.getState()).toMatchObject({
+      trackingStatus: "idle",
+      isAnalyzing: false,
+      didClose: false,
+      sessionId: "live",
+    });
+  });
+
   it("rejects close failure without requiring didClose", async () => {
     resetState({ trackingStatus: "tracking", sessionId: "live" });
     const stop = asleepActions.stopTracking();

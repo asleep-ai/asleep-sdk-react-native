@@ -715,7 +715,7 @@ export const asleepActions: AsleepActions = {
         normalizeError(error, "STOP_TRACKING_FAILED").code === "TRACKING_INACTIVE" &&
         !useAsleepStore.getState().didClose
       ) {
-        return storeAndThrow(normalizeError(error, "TRACKING_INACTIVE"), inactiveRecording);
+        return guardedFailure(error, "TRACKING_INACTIVE", errorBefore, inactiveRecording);
       }
       return guardedFailure(error, "STOP_TRACKING_FAILED", errorBefore);
     } finally {

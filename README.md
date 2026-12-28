@@ -163,15 +163,25 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const [isReady, setIsReady] = useState(false);
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
+  const shouldStop =
+    asleep.isTracking || asleep.error?.category === "recordingDead";
+
+  const [deferred, setDeferred] = useState(false);
+  const [retry, setRetry] = useState(0);
+
   useEffect(() => {
+    if (deferred && shouldStop) return;
     if (hasBootstrapped.current) return;
     hasBootstrapped.current = true;
 
     async function bootstrap() {
       const { hasActiveSession } = await asleep.checkAndRestoreTracking();
-      if (hasActiveSession && (Platform.OS === "ios" || !userId)) return;
+      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
+        hasBootstrapped.current = false;
+        setDeferred(true);
+        return;
+      }
       await asleep.initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
-
       await asleep.checkBatteryOptimization();
       setIsReady(true);
     }
@@ -180,6 +190,9 @@ export function SleepTracker({ userId }: { userId?: string }) {
       setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
     });
   }, [
+    deferred,
+    shouldStop,
+    retry,
     userId,
     asleep.checkAndRestoreTracking,
     asleep.initAsleepConfig,
@@ -221,13 +234,20 @@ export function SleepTracker({ userId }: { userId?: string }) {
     }
   }
 
-  const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
-
   return (
     <View>
       <Text>Status: {asleep.status}</Text>
       {bootstrapMessage ? <Text>{bootstrapMessage}</Text> : null}
+      {bootstrapMessage && !shouldStop ? (
+        <Button
+          title="Retry setup"
+          onPress={() => {
+            setBootstrapMessage(null);
+            hasBootstrapped.current = false;
+            setRetry((value) => value + 1);
+          }}
+        />
+      ) : null}
       {asleep.error ? <Text>{asleep.error.message}</Text> : null}
       <Button
         title={shouldStop ? "Stop tracking" : "Start tracking"}

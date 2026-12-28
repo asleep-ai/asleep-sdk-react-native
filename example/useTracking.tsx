@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Platform } from "react-native";
 import { useAsleep, type AsleepSession } from "../src";
 import { create } from "zustand";
@@ -72,14 +72,17 @@ export const useTracking = () => {
     setAstId,
   } = useTrackingStore();
 
-  // Initialize SDK
+  const attemptedSetup = useRef(false);
+  const [deferred, setDeferred] = useState(false);
+  const shouldStop = isTracking || error?.category === "recordingDead";
+
   useEffect(() => {
+    if (isSetupComplete || isSetupInProgress || attemptedSetup.current) return;
+    if (deferred && shouldStop) return;
+    attemptedSetup.current = true;
     enableLog(true);
-    console.log("🐤 isSetupComplete", isSetupComplete);
-    if (!isSetupComplete && !isSetupInProgress) {
-      initSDK();
-    }
-  }, [isSetupComplete, isSetupInProgress]);
+    void initSDK();
+  }, [deferred, shouldStop, isSetupComplete, isSetupInProgress]);
 
   // Manage start time when tracking state changes
   useEffect(() => {
@@ -180,7 +183,11 @@ export const useTracking = () => {
       const { hasActiveSession } = await checkAndRestoreTracking();
       // This sample stores identity only in memory. A production host must
       // load the saved owner for this account before restoring configuration.
-      if (hasActiveSession && (Platform.OS === "ios" || !_astId)) return;
+      if (hasActiveSession && (Platform.OS === "ios" || !_astId)) {
+        attemptedSetup.current = false;
+        setDeferred(true);
+        return;
+      }
 
       // IMPORTANT: Check battery optimization on BOTH platforms
       // This ensures iOS developers test battery optimization handling,
@@ -225,7 +232,8 @@ export const useTracking = () => {
       console.error("initSDK error:", error);
       Alert.alert(
         "Error",
-        `Failed to initialize SDK: ${error?.message || String(error)}`
+        `Failed to initialize SDK: ${error?.message || String(error)}`,
+        [{ text: "Cancel" }, { text: "Retry", onPress: () => void initSDK(preferredAstId) }]
       );
     }
   };
