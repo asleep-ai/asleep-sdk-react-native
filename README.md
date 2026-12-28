@@ -164,7 +164,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
   const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
+    asleep.isTracking || (asleep.error?.category === "recordingDead" && !asleep.didClose);
 
   const [deferred, setDeferred] = useState(false);
   const [retry, setRetry] = useState(0);

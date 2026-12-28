@@ -227,7 +227,7 @@ async function startSleepTracking() {
 
 async function handleTrackingPress() {
   const shouldStop =
-    asleep.isTracking || asleep.error?.category === "recordingDead";
+    asleep.isTracking || (asleep.error?.category === "recordingDead" && !asleep.didClose);
 
   if (shouldStop) {
     await asleep.stopTracking();

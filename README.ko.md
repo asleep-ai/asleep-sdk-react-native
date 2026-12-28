@@ -148,6 +148,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const {
     status,
     isTracking,
+    didClose,
     error,
     checkAndRestoreTracking,
     initAsleepConfig,
@@ -162,7 +163,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
   const shouldStop =
-    isTracking || error?.category === "recordingDead";
+    isTracking || (error?.category === "recordingDead" && !didClose);
 
   const [deferred, setDeferred] = useState(false);
   const [retry, setRetry] = useState(0);

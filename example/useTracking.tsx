@@ -74,7 +74,7 @@ export const useTracking = () => {
 
   const attemptedSetup = useRef(false);
   const [deferred, setDeferred] = useState(false);
-  const shouldStop = isTracking || error?.category === "recordingDead";
+  const shouldStop = isTracking || (error?.category === "recordingDead" && !didClose);
 
   useEffect(() => {
     if (isSetupComplete || isSetupInProgress || attemptedSetup.current) return;

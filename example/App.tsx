@@ -68,7 +68,7 @@ const App = () => {
 
   // recordingDead leaves the native session open while isTracking is false, so
   // the session must still be stopped before a new one can start.
-  const shouldStop = isTracking || error?.category === "recordingDead";
+  const shouldStop = isTracking || (error?.category === "recordingDead" && !didClose);
 
   // useTracking hook에서 로그 처리
   useEffect(() => {
