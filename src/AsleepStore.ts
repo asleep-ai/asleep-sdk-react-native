@@ -434,6 +434,21 @@ const normalizeReport = (report: any, sessionId: string): AsleepReport => {
   return converted as AsleepReport;
 };
 
+// Android ignores endSleepTracking while beginSleepTracking is still pending.
+// Reserve the transition before the permission checks yield to another action.
+let pendingStart: Promise<void> | undefined;
+let stopping = false;
+let restoring = false;
+let previousSessionId: string | null = null;
+// Recorder absence is actionable, but does not prove a successful server close.
+const inactiveRecording = {
+  trackingStatus: "idle" as const,
+  isAnalyzing: false,
+  trackingStartTime: null,
+  didClose: false,
+};
+let pendingClose: { resolve: () => void; reject: (error: AsleepError) => void } | undefined;
+
 export const asleepActions: AsleepActions = {
   setup: async (config) => {
     const credentials = resolveCredentials(config);
@@ -442,7 +457,7 @@ export const asleepActions: AsleepActions = {
     if (state.setupStatus === "inProgress") {
       storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Setup is already in progress."));
     }
-    if (state.trackingStatus !== "idle") {
+    if (pendingStart || stopping || restoring || state.trackingStatus !== "idle") {
       storeAndThrow(new AsleepError("INVALID_STATE", "Cannot execute setup while tracking is in progress."));
     }
 
@@ -480,9 +495,11 @@ export const asleepActions: AsleepActions = {
     if (state.setupStatus === "inProgress") {
       return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Setup is already in progress."));
     }
-    // No tracking-state guard here: checkAndRestoreTracking() reconnects a live
-    // session before the app configures the SDK, so this must remain callable
-    // while trackingStatus is "tracking" (v1 behavior the restore flow relies on).
+    // Android can restore a live recorder's config without a join. On iOS
+    // even a same-user join can end the recording (Asleep.swift, 3.3.3).
+    if (pendingStart || stopping || (Platform.OS === "ios" && state.trackingStatus !== "idle")) {
+      return storeAndThrow(new AsleepError("INVALID_STATE", "Cannot reconfigure an active recording."));
+    }
     const errorBefore = state.error;
     addLog("[initAsleepConfig] Start");
     useAsleepStore.setState({ setupStatus: "inProgress", isUserConfigReady: false });
@@ -495,13 +512,12 @@ export const asleepActions: AsleepActions = {
         config.baseUrl,
         config.callbackUrl,
       );
-      // Both platforms resolve after the user join with { userId }. This
-      // resolution, not onUserJoined, enables readiness for this init.
+      // A saved Android configuration has no user-joined callback.
       const joined = typeof result?.userId === "string" && result.userId.length > 0;
       useAsleepStore.setState({
         setupStatus: "complete",
         isInitialized: true,
-        ...(joined ? { isUserConfigReady: true } : {}),
+        ...(joined ? { isUserConfigReady: true, userId: result.userId } : {}),
       });
       clearErrorIfUnchanged(errorBefore);
       addLog("[initAsleepConfig] Success");
@@ -514,21 +530,29 @@ export const asleepActions: AsleepActions = {
   },
 
   checkAndRestoreTracking: async () => {
+    if (pendingStart || stopping || restoring) {
+      return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Tracking transition is already pending."));
+    }
+    restoring = true;
     const errorBefore = useAsleepStore.getState().error;
     addLog("[checkAndRestoreTracking] Start");
     try {
       const isAlive = await AsleepModule.isSleepTrackingAlive();
-      let trackingStatus = useAsleepStore.getState().trackingStatus;
-      if (isAlive && Platform.OS === "android") {
-        const isConnected = await AsleepModule.connectSleepTracking();
-        if (isConnected) trackingStatus = "tracking";
-      }
-      useAsleepStore.setState({ hasCheckedStatus: true, trackingStatus });
+      const connected = isAlive && !stopping && (Platform.OS === "ios" || (await AsleepModule.connectSleepTracking()));
+      useAsleepStore.setState({
+        hasCheckedStatus: true,
+        ...(!isAlive && !stopping && useAsleepStore.getState().trackingStatus !== "idle" ? inactiveRecording : {}),
+        ...(connected && !stopping && useAsleepStore.getState().trackingStatus === "idle"
+          ? { trackingStatus: "tracking" as const, didClose: false, sessionId: null }
+          : {}),
+      });
       clearErrorIfUnchanged(errorBefore);
       addLog(`[checkAndRestoreTracking] Complete - hasActiveSession: ${isAlive}`);
       return { hasActiveSession: isAlive };
     } catch (error) {
       return guardedFailure(error, "CHECK_AND_RESTORE_FAILED", errorBefore);
+    } finally {
+      restoring = false;
     }
   },
 
@@ -588,66 +612,105 @@ export const asleepActions: AsleepActions = {
     if (state.setupStatus === "inProgress") {
       storeAndThrow(new AsleepError("INVALID_STATE", "Cannot start tracking while setup is in progress."));
     }
-    if (state.trackingStatus !== "idle") {
+    if (pendingStart || stopping || restoring || state.trackingStatus !== "idle") {
       storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Tracking is already in progress."));
     }
 
     const errorBefore = state.error;
+    pendingStart = (async () => {
+      try {
+        if (!(await asleepActions.hasRequiredPermissions())) {
+          storeAndThrow(
+            new AsleepError(
+              "PERMISSION_DENIED",
+              "Microphone permission is required. Call requestRequiredPermissions() before startTracking().",
+            ),
+          );
+        }
+
+        if (Platform.OS === "android" && !(await AsleepModule.isBatteryOptimizationExempted())) {
+          storeAndThrow(
+            new AsleepError(
+              "BATTERY_NOT_EXEMPTED",
+              "Battery optimization must be disabled before startTracking(). Call requestBatteryOptimizationExemption().",
+            ),
+          );
+        }
+
+        previousSessionId = state.sessionId;
+        useAsleepStore.setState({
+          didClose: false,
+          sessionId: null,
+          trackingStatus: "tracking",
+          isAnalyzing: false,
+          trackingStartTime: new Date(),
+        });
+        await AsleepModule.startTracking(config);
+        clearErrorIfUnchanged(errorBefore);
+        addLog("[startTracking] Success");
+      } catch (error) {
+        return guardedFailure(error, "START_TRACKING_FAILED", errorBefore, {
+          trackingStatus: "idle",
+          isAnalyzing: false,
+          trackingStartTime: null,
+        });
+      }
+    })();
     try {
-      if (!(await asleepActions.hasRequiredPermissions())) {
-        storeAndThrow(
-          new AsleepError(
-            "PERMISSION_DENIED",
-            "Microphone permission is required. Call requestRequiredPermissions() before startTracking().",
-          ),
-        );
-      }
-
-      if (Platform.OS === "android" && !(await AsleepModule.isBatteryOptimizationExempted())) {
-        storeAndThrow(
-          new AsleepError(
-            "BATTERY_NOT_EXEMPTED",
-            "Battery optimization must be disabled before startTracking(). Call requestBatteryOptimizationExemption().",
-          ),
-        );
-      }
-
-      useAsleepStore.setState({
-        didClose: false,
-        trackingStatus: "tracking",
-        isAnalyzing: false,
-        trackingStartTime: new Date(),
-      });
-      await AsleepModule.startTracking(config);
-      clearErrorIfUnchanged(errorBefore);
-      addLog("[startTracking] Success");
-    } catch (error) {
-      return guardedFailure(error, "START_TRACKING_FAILED", errorBefore, {
-        trackingStatus: "idle",
-        isAnalyzing: false,
-        trackingStartTime: null,
-      });
+      await pendingStart;
+    } finally {
+      pendingStart = undefined;
     }
   },
 
   stopTracking: async (options) => {
     const range = resolveAnalysisRange(options?.analysisRange);
+    if (stopping) return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Stop is already pending."));
     const errorBefore = useAsleepStore.getState().error;
+    stopping = true;
+    const release = initializeAsleepListeners();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      // Always pass both arguments: older expo-modules-core versions do not let
-      // trailing nullable arguments be omitted.
-      const result = await AsleepModule.stopTracking(range ? range[0] : null, range ? range[1] : null);
-      useAsleepStore.setState({
-        didClose: true,
-        ...(typeof result === "string" && result ? { sessionId: result } : {}),
-        trackingStatus: "idle",
-        isAnalyzing: false,
-        trackingStartTime: null,
+      if (pendingStart) await pendingStart;
+      const current = useAsleepStore.getState();
+      if (current.trackingStatus === "idle" && current.didClose) {
+        if (current.error?.category === "terminal") throw current.error;
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        // Register first: native may synchronously deliver the final event.
+        pendingClose = { resolve, reject };
+        timeout = setTimeout(() => {
+          const unconfirmed = () =>
+            reject(new AsleepError("STOP_TRACKING_FAILED", "No close confirmation within 60 seconds."));
+          // Keep the close listener live while probing. A failed or silent probe
+          // must not clear a session whose recorder may still be running.
+          timeout = setTimeout(unconfirmed, 2000);
+          Promise.resolve()
+            .then(() => AsleepModule.isSleepTrackingAlive())
+            .then((alive) => {
+              if (alive === false) reject(new AsleepError("TRACKING_INACTIVE", "Recorder is no longer active."));
+              else unconfirmed();
+            }, unconfirmed);
+        }, 60000);
+        // Native acknowledgement alone never proves that recording ended.
+        AsleepModule.stopTracking(range ? range[0] : null, range ? range[1] : null).catch(reject);
       });
       clearErrorIfUnchanged(errorBefore);
-      addLog(`[stopTracking] Success - result: ${result}`);
+      addLog("[stopTracking] Confirmed");
     } catch (error) {
+      if (
+        normalizeError(error, "STOP_TRACKING_FAILED").code === "TRACKING_INACTIVE" &&
+        !useAsleepStore.getState().didClose
+      ) {
+        return storeAndThrow(normalizeError(error, "TRACKING_INACTIVE"), inactiveRecording);
+      }
       return guardedFailure(error, "STOP_TRACKING_FAILED", errorBefore);
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
+      pendingClose = undefined;
+      stopping = false;
+      release();
     }
   },
 
@@ -933,7 +996,7 @@ const transitionForEvent = (
     case "onTrackingClosed":
       return {
         partial: {
-          sessionId: payload.sessionId,
+          sessionId: payload.sessionId || state.sessionId,
           trackingStatus: "idle",
           isAnalyzing: false,
           didClose: true,
@@ -1046,7 +1109,15 @@ const transitionForEvent = (
 
 const applyEvent = (eventType: EventName, payload: unknown) => {
   const state = useAsleepStore.getState();
+  if (eventType === "onTrackingClosed") {
+    const id = (payload as { sessionId?: string } | null)?.sessionId;
+    if (id && (state.sessionId ? id !== state.sessionId : id === previousSessionId)) return;
+  }
   const transition = transitionForEvent(eventType, payload, state);
+  if (eventType === "onTrackingClosed") pendingClose?.resolve();
+  if (eventType === "onTrackingFailed" && transition.partial.error?.category === "terminal") {
+    pendingClose?.reject(transition.partial.error);
+  }
   useAsleepStore.setState({ ...transition.partial, ...logPartial(transition.log, state) });
   if (transition.requestAnalysis) {
     void asleepActions.requestAnalysis().catch((error) => {

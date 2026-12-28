@@ -1,5 +1,5 @@
 import { useCallback, useEffect } from "react";
-import { Alert } from "react-native";
+import { Alert, Platform } from "react-native";
 import { useAsleep, type AsleepSession } from "../src";
 import { create } from "zustand";
 
@@ -136,9 +136,12 @@ export const useTracking = () => {
   };
 
   const stopTrackingWrapper = async () => {
-    await stopTracking();
-    setTrackingStartTime(null);
-    console.log("🐤 Tracking stopped");
+    try {
+      await stopTracking();
+      setTrackingStartTime(null);
+    } catch {
+      Alert.alert("Stop not confirmed", "Check tracking status before starting again.");
+    }
   };
 
   const hasBeen30 = () => {
@@ -174,7 +177,10 @@ export const useTracking = () => {
         return;
       }
 
-      await checkAndRestoreTracking();
+      const { hasActiveSession } = await checkAndRestoreTracking();
+      // This sample stores identity only in memory. A production host must
+      // load the saved owner for this account before restoring configuration.
+      if (hasActiveSession && (Platform.OS === "ios" || !_astId)) return;
 
       // IMPORTANT: Check battery optimization on BOTH platforms
       // This ensures iOS developers test battery optimization handling,

@@ -423,7 +423,8 @@ describe("action contracts", () => {
     ]);
   });
 
-  it("initAsleepConfig stays callable while a restored session is tracking", async () => {
+  it("initAsleepConfig stays callable for Android saved-config restore", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
     resetState({ trackingStatus: "tracking" });
     await asleepActions.initAsleepConfig({ apiKey: "key" });
     expect(mockModule.initAsleepConfig).toHaveBeenCalledTimes(1);
@@ -681,13 +682,140 @@ describe("user metadata", () => {
   });
 });
 
+describe("tracking transitions", () => {
+  it("rejects iOS re-init while a recording survives", async () => {
+    mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+    await expect(asleepActions.checkAndRestoreTracking()).resolves.toEqual({ hasActiveSession: true });
+    expect(useAsleepStore.getState().trackingStatus).toBe("tracking");
+    await expect(asleepActions.initAsleepConfig({ apiKey: "key" })).rejects.toMatchObject({ code: "INVALID_STATE" });
+    expect(mockModule.initAsleepConfig).not.toHaveBeenCalled();
+  });
+
+  it.each([null, undefined])("does not mistake bridge acknowledgement %p for close", async (ack) => {
+    resetState({ trackingStatus: "tracking", sessionId: "live" });
+    mockModule.stopTracking.mockResolvedValueOnce(ack);
+    const stop = asleepActions.stopTracking();
+    await Promise.resolve();
+    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "tracking", didClose: false });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "stale" });
+    expect(useAsleepStore.getState().didClose).toBe(false);
+    mockEmitter.__emit("onTrackingFailed", { sdkCode: 23000 });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "live" });
+    await stop;
+    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true, sessionId: "live" });
+  });
+
+  it("treats a confirmed prior close as idempotent", async () => {
+    resetState({ didClose: true, sessionId: "closed" });
+    await asleepActions.stopTracking();
+    expect(mockModule.stopTracking).not.toHaveBeenCalled();
+  });
+
+  it("preserves the active listener during start and stop and ignores a delayed previous close", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true, sessionId: "old", didClose: true });
+    const start = asleepActions.startTracking();
+    await expect(asleepActions.checkAndRestoreTracking()).rejects.toMatchObject({ code: "OPERATION_IN_PROGRESS" });
+    await start;
+    const stop = asleepActions.stopTracking();
+    await expect(asleepActions.checkAndRestoreTracking()).rejects.toMatchObject({ code: "OPERATION_IN_PROGRESS" });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "old" });
+    expect(useAsleepStore.getState()).toMatchObject({ didClose: false, trackingStatus: "tracking" });
+    expect(mockModule.connectSleepTracking).not.toHaveBeenCalled();
+    mockEmitter.__emit("onTrackingCreated", { sessionId: "new" });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "new" });
+    await stop;
+    expect(useAsleepStore.getState()).toMatchObject({ didClose: true, sessionId: "new" });
+  });
+
+  it("rejects close failure without requiring didClose", async () => {
+    resetState({ trackingStatus: "tracking", sessionId: "live" });
+    const stop = asleepActions.stopTracking();
+    mockEmitter.__emit("onTrackingFailed", { sdkCode: 24401 });
+    await expect(stop).rejects.toMatchObject({ sdkCode: 24401 });
+    expect(useAsleepStore.getState().sessionId).toBe("live");
+  });
+
+  describe.each(["android", "ios"] as const)("%s external termination", (OS) => {
+    beforeEach(() => {
+      setMockPlatform({ OS, Version: 34 });
+      resetState({ trackingStatus: "tracking", sessionId: "live", isAnalyzing: true });
+    });
+    it("makes the recorder idle without inventing a close on a negative restore probe", async () => {
+      await asleepActions.checkAndRestoreTracking();
+      expect(useAsleepStore.getState()).toMatchObject({
+        trackingStatus: "idle",
+        didClose: false,
+        isAnalyzing: false,
+        sessionId: "live",
+      });
+    });
+    it("clears stale activity when native reports no recorder", async () => {
+      mockModule.stopTracking.mockRejectedValueOnce({ code: "TRACKING_INACTIVE" });
+      await expect(asleepActions.stopTracking()).rejects.toMatchObject({ code: "TRACKING_INACTIVE" });
+      expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: false, sessionId: "live" });
+    });
+    it("rechecks liveness after a silent stop", async () => {
+      jest.useFakeTimers();
+      try {
+        const stop = asleepActions.stopTracking();
+        jest.advanceTimersByTime(60000);
+        await expect(stop).rejects.toMatchObject({ code: "TRACKING_INACTIVE" });
+        expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: false, sessionId: "live" });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+  it("times out without asserting success, then accepts a late close", async () => {
+    mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+    jest.useFakeTimers();
+    try {
+      resetState({ trackingStatus: "tracking", sessionId: "live" });
+      const stop = asleepActions.stopTracking();
+      jest.advanceTimersByTime(60000);
+      await expect(stop).rejects.toMatchObject({ code: "STOP_TRACKING_FAILED" });
+      expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "tracking", didClose: false });
+      mockEmitter.__emit("onTrackingClosed", { sessionId: "live" });
+      expect(useAsleepStore.getState().didClose).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("waits for an Android start before issuing one stop", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
+    let resolve!: () => void;
+    mockModule.startTracking.mockReturnValueOnce(
+      new Promise<void>((done) => {
+        resolve = done;
+      }),
+    );
+    const start = asleepActions.startTracking();
+    const stop = asleepActions.stopTracking();
+    expect(mockModule.stopTracking).not.toHaveBeenCalled();
+    resolve();
+    await start;
+    expect(mockModule.stopTracking).toHaveBeenCalledTimes(1);
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "live" });
+    await stop;
+  });
+});
+
 describe("stopTracking analysis range", () => {
+  beforeEach(() => {
+    mockModule.stopTracking.mockImplementation(async () => {
+      mockEmitter.__emit("onTrackingClosed", { sessionId: "session-1" });
+    });
+  });
   const start = new Date("2026-11-18T00:00:00.000Z");
   const end = new Date("2026-11-18T06:30:00.000Z");
 
   it("keeps the zero-argument native call when no range is supplied", async () => {
     resetState({ trackingStatus: "tracking" });
     await asleepActions.stopTracking();
+    resetState({ trackingStatus: "tracking" });
     await asleepActions.stopTracking({});
     expect(mockModule.stopTracking).toHaveBeenCalledTimes(2);
     expect(mockModule.stopTracking.mock.calls).toEqual([

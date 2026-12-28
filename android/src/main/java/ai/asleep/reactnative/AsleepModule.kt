@@ -49,6 +49,9 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.net.Uri
 import java.util.Date
+import java.util.concurrent.atomic.AtomicReference
+import android.os.Handler
+import android.os.Looper
 
 class AsleepModule : Module() {
     private val gson = Gson()
@@ -64,7 +67,7 @@ class AsleepModule : Module() {
     private var _reportManager: Reports? = null
     
     // Added variables to replace PreferenceHelper
-    private var isTracking = false
+    @Volatile private var isTracking = false
     // Identity of the credentials used for the last initAsleepConfig: "apiKey:<key>" or
     // "appId:<id>". Keys the reconnect short-circuit for both auth modes.
     private var savedCredentialId: String? = null
@@ -75,6 +78,10 @@ class AsleepModule : Module() {
     enum class TrackingState { STATE_TRACKING_STOPPED, STATE_TRACKING_STARTING, STATE_TRACKING_STARTED, STATE_TRACKING_STOPPING}
 
     companion object {
+        // Immediate start refusals do not tear down a running session. In
+        // particular, later upload failures must not reject the start promise.
+        private val START_REFUSALS = setOf(10000, 10001, 11001, 11002, 11008)
+
         public const val MICROPHONE_PERMISSION_REQUEST_CODE = 1001
 
         // Error codes for which Android SDK 3.2.x-3.3.1 AsleepCore.onErrorCodeReceived tears
@@ -91,16 +98,17 @@ class AsleepModule : Module() {
     }
 
     // Factory for the AsleepTrackingListener used by both connectSleepTracking
-    // and beginSleepTracking. Pass a non-null `promise` for beginSleepTracking
+    // and beginSleepTracking. Pass a non-null `start` for beginSleepTracking
     // (resolved in onStart, rejected in onFail); pass null for connectSleepTracking
     // whose promise is resolved synchronously by the caller.
     //
     // failedTerminally guards against the Android SDK 3.2.x quirk of firing
     // onFinish after onFail for fatal errors. Without it JS receives both
     // onTrackingFailed and onTrackingClosed for one fatal error.
-    private fun createTrackingListener(promise: Promise? = null): Asleep.AsleepTrackingListener {
+    private fun createTrackingListener(start: AtomicReference<Promise?>? = null): Asleep.AsleepTrackingListener {
         return object : Asleep.AsleepTrackingListener {
             private var failedTerminally = false
+            private var started = false
 
             override fun onFail(errorCode: Int, detail: String) {
                 // Only terminal codes kill the native session (and dual-fire onFinish,
@@ -120,7 +128,9 @@ class AsleepModule : Module() {
                     "errorCode" to errorCode,
                     "sdkCode" to errorCode
                 ))
-                promise?.reject("TRACKING_FAILED", "Sleep tracking failed: $errorCode - $detail", null)
+                if (failedTerminally || errorCode in START_REFUSALS) {
+                    start?.getAndSet(null)?.reject("TRACKING_FAILED", "Sleep tracking failed: $errorCode - $detail", null)
+                }
             }
 
             override fun onFinish(sessionId: String?) {
@@ -139,10 +149,19 @@ class AsleepModule : Module() {
             }
 
             override fun onStart(sessionId: String) {
+                if (started || failedTerminally) return
+                started = true
+                val accepted = start?.getAndSet(null)
                 isTracking = true
+                if (start != null && accepted == null) {
+                    // This start timed out. Do not leave the microphone running
+                    // after the host was told it failed.
+                    Asleep.endSleepTracking()
+                    return
+                }
                 sendEvent("onTrackingCreated", mapOf("sessionId" to sessionId))
                 sendEvent("onDebugLog", mapOf("message" to "Sleep tracking started: $sessionId"))
-                promise?.resolve(mapOf("sessionId" to sessionId))
+                accepted?.resolve(mapOf("sessionId" to sessionId))
             }
         }
     }
@@ -233,11 +252,30 @@ class AsleepModule : Module() {
                 val useToken = appId != null && appSecret != null
                 val credentialId = if (useToken) "appId:$appId" else "apiKey:$apiKey"
 
-                // Only a live config from a previous successful init may take the shortcut;
-                // after a failed re-init the config is null and init must run again.
-                if (isTracking && _asleepConfig != null && savedCredentialId == credentialId && savedUserId == userId) {
-                    promise.resolve(mapOf("userId" to (savedUserId ?: "")))
-                    sendEvent("onDebugLog", mapOf("message" to "Service reconnected"))
+                // In 3.3.2, a new join can close the current OPEN session
+                // (InitAsleepConfigTask.kt:137-161). Never fall back to joining.
+                if (isTracking || Asleep.isSleepTrackingAlive(context)) {
+                    if (!isTracking || userId.isNullOrBlank() ||
+                        (savedCredentialId != null && savedCredentialId != credentialId) ||
+                        (savedUserId != null && savedUserId != userId)) {
+                        promise.reject("RESTORE_CONFIG_FAILED", "Reconnect and supply the recording owner's credentials", null)
+                        return@AsyncFunction
+                    }
+                    val restored = _asleepConfig ?: if (appId != null && appSecret != null) {
+                        Asleep.restoreAsleepConfig(context, appId, appSecret)
+                    } else {
+                        Asleep.restoreAsleepConfig(context, requireNotNull(apiKey))
+                    }
+                    if (restored == null || restored.userId != userId ||
+                        (!baseUrl.isNullOrBlank() && restored.baseUrl != baseUrl)) {
+                        promise.reject("RESTORE_CONFIG_FAILED", "No matching recording configuration", null)
+                        return@AsyncFunction
+                    }
+                    _reportManager = Asleep.createReports(restored)
+                    _asleepConfig = restored
+                    savedCredentialId = credentialId
+                    savedUserId = userId
+                    promise.resolve(mapOf("userId" to userId))
                     return@AsyncFunction
                 }
 
@@ -319,7 +357,8 @@ class AsleepModule : Module() {
             try {
                 val context = appContext.reactContext!!.applicationContext
                 val isAlive = Asleep.isSleepTrackingAlive(context)
-                
+                if (!isAlive) isTracking = false
+
                 sendEvent("onDebugLog", mapOf("message" to "isSleepTrackingAlive: $isAlive"))
                 promise.resolve(isAlive)
             } catch (e: Exception) {
@@ -334,7 +373,10 @@ class AsleepModule : Module() {
                 // The TypeScript layer checks isSleepTrackingAlive before calling this
                 sendEvent("onDebugLog", mapOf("message" to "Restoring connection to sleep tracking service..."))
                 
-                // Mark tracking as active
+                if (!Asleep.isSleepTrackingAlive(appContext.reactContext!!.applicationContext)) {
+                    promise.reject("CONNECTION_ERROR", "Recorder is no longer active", null)
+                    return@AsyncFunction
+                }
                 isTracking = true
                 
                 // Re-establish the tracking listener to receive events from the existing service
@@ -344,12 +386,14 @@ class AsleepModule : Module() {
                 sendEvent("onDebugLog", mapOf("message" to "Successfully restored connection to existing sleep tracking service"))
                 promise.resolve(true)
             } catch (e: Exception) {
+                isTracking = false
                 sendEvent("onDebugLog", mapOf("message" to "Error connecting to tracking service: ${e.message}"))
                 promise.reject("CONNECTION_ERROR", "Failed to connect to tracking service: ${e.message}", e)
             }
         }
         
         AsyncFunction("startTracking") { config: Map<String, Any>?, promise: Promise ->
+            val start = AtomicReference<Promise?>(promise)
             try {
                 if (!hasRequiredPermissions()) {
                     // beginSleepTracking would crash with SecurityException at
@@ -388,8 +432,14 @@ class AsleepModule : Module() {
                     context.resources.getIdentifier(iconName as String, "drawable", context.packageName)
                 } ?: context.applicationInfo.icon
                 
-                val processAlive = Asleep.isSleepTrackingAlive(context)
-                sendEvent("onDebugLog", mapOf("message" to "$processAlive"))
+                if (isTracking || Asleep.isSleepTrackingAlive(context)) {
+                    promise.reject("OPERATION_IN_PROGRESS", "Tracking is already active", null)
+                    return@AsyncFunction
+                }
+                // A start during an SDK transition may be ignored without a callback.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    start.getAndSet(null)?.reject("START_TRACKING_FAILED", "No start confirmation within 60 seconds", null)
+                }, 60_000L)
                 
                 Asleep.beginSleepTracking(
                     asleepConfig = _asleepConfig!!,
@@ -397,13 +447,13 @@ class AsleepModule : Module() {
                     notificationTitle = notificationTitle,
                     notificationText = notificationText,
                     notificationIcon = notificationIcon,
-                    asleepTrackingListener = createTrackingListener(promise)
+                    asleepTrackingListener = createTrackingListener(start)
                 )
 
                 sendEvent("onDebugLog", mapOf("message" to "Tracking started"))
             } catch (e: Exception) {
                 sendEvent("onDebugLog", mapOf("message" to "Failed to start tracking: ${e.message}"))
-                promise.reject("UNEXPECTED_ERROR", "Failed to start tracking: ${e.message}", e)
+                start.getAndSet(null)?.reject("UNEXPECTED_ERROR", "Failed to start tracking: ${e.message}", e)
             }
         }
 
@@ -413,12 +463,17 @@ class AsleepModule : Module() {
 
         // Range bounds are epoch milliseconds; JS validates start < end before calling.
         AsyncFunction("stopTracking") { analysisStartMs: Double?, analysisEndMs: Double?, promise: Promise ->
+            if (!Asleep.isSleepTrackingAlive(appContext.reactContext!!.applicationContext)) {
+                isTracking = false
+                promise.reject("TRACKING_INACTIVE", "No active recorder to confirm a close", null)
+                return@AsyncFunction
+            }
             if (analysisStartMs != null && analysisEndMs != null) {
                 Asleep.endSleepTracking(Date(analysisStartMs.toLong()), Date(analysisEndMs.toLong()))
             } else {
                 Asleep.endSleepTracking()
             }
-            isTracking = false
+            // Only onFinish or a terminal onFail confirms termination.
             promise.resolve(null)
         }
 
@@ -472,6 +527,7 @@ class AsleepModule : Module() {
             } catch (e: Exception) {
                 val errorMessage = "Get report list failed: ${e.message}"
                 sendEvent("onDebugLog", mapOf("message" to errorMessage))
+                promise.reject("GET_REPORT_LIST_FAILED", errorMessage, e)
             }
         }
 
