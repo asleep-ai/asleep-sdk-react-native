@@ -4,6 +4,7 @@ packages:
 # Security and compatibility pins applied to the dev tree.
 # Library publish artifacts are unaffected (devDependencies only).
 overrides:
+  "oxfmt>tinypool": "2.1.2"
   "@babel/plugin-transform-modules-systemjs@<7.29.4": ">=7.29.4"
   "@tootallnate/once@<3.0.1": ">=3.0.1"
   "@xmldom/xmldom@<0.8.13": ">=0.8.13"
