@@ -1666,6 +1666,21 @@ describe("analysis of the current session only", () => {
     expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", sessionId: "restored" });
   });
 
+  it("keeps the restored session ID when its analysis arrives before the reconnect resolves", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+    mockModule.connectSleepTracking.mockImplementationOnce(async () => {
+      mockEmitter.__emit("onAnalysisResult", { id: "early" });
+      return true;
+    });
+    await asleepActions.checkAndRestoreTracking();
+    expect(useAsleepStore.getState()).toMatchObject({
+      trackingStatus: "tracking",
+      sessionId: "early",
+      analysisResult: { id: "early" },
+    });
+  });
+
   it.each([false, true])("an iOS analysis failure ends isAnalyzing in one update, logging %s", (showDebugLog) => {
     resetState({ trackingStatus: "tracking", isAnalyzing: true, showDebugLog });
     const listener = jest.fn();

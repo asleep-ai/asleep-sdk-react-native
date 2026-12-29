@@ -572,7 +572,7 @@ export const asleepActions: AsleepActions = {
     }
     restoring = true;
     const generation = recordingGeneration;
-    const errorBefore = useAsleepStore.getState().error;
+    const { error: errorBefore, analysisResult: analysisBefore } = useAsleepStore.getState();
     addLog("[checkAndRestoreTracking] Start");
     try {
       const isAlive = await AsleepModule.isSleepTrackingAlive();
@@ -587,6 +587,8 @@ export const asleepActions: AsleepActions = {
         return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
       }
       const current = useAsleepStore.getState();
+      // The restored recording's analysis can arrive before the reconnect resolves.
+      const restoredAnalysis = current.analysisResult === analysisBefore ? null : current.analysisResult;
       useAsleepStore.setState({
         hasCheckedStatus: true,
         ...(!isAlive && !stopping && (current.trackingStatus !== "idle" || current.deadRecording)
@@ -594,7 +596,12 @@ export const asleepActions: AsleepActions = {
           : {}),
         // A dead recording is alive natively only because its session is open.
         ...(connected && !stopping && current.trackingStatus === "idle" && !current.deadRecording
-          ? { trackingStatus: "tracking" as const, didClose: false, sessionId: null, analysisResult: null }
+          ? {
+              trackingStatus: "tracking" as const,
+              didClose: false,
+              sessionId: restoredAnalysis?.id ?? null,
+              analysisResult: restoredAnalysis,
+            }
           : {}),
       });
       clearErrorIfUnchanged(errorBefore);
