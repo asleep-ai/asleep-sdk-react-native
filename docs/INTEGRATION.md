@@ -32,7 +32,7 @@ flowchart LR
 
 Three rules prevent most integration failures:
 
-1. Check for surviving tracking before configuration. These instructions require the unreleased native bridge. In 2.1.0, initializing after Android process loss may close a live session.
+1. Check for surviving tracking before configuration. These instructions require 2.1.1 or later. In 2.1.0, initializing after Android process loss may close a live session.
 2. Request runtime permissions only from a user action. `startTracking()` checks permissions but does not request them.
 3. Treat the SDK state as native facts. Keep product workflow, persistence, timers, retries, UI, and analytics in the app.
 

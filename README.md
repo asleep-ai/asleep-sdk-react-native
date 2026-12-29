@@ -29,7 +29,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 
 | react-native-asleep | iOS SDK | Android SDK |
 |---|---|---|
-| Unreleased | 3.3.3 | 3.3.3 |
+| 2.1.1 | 3.3.3 | 3.3.3 |
 | 2.1.0 | 3.3.3 | 3.3.1 |
 | 2.0.0 | 3.3.2 | 3.3.1 |
 | 1.0.17 – 1.2.0 | 3.2.0 | 3.2.1 |
@@ -37,9 +37,9 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
-The unreleased version no longer adds `SYSTEM_ALERT_WINDOW` and `USE_FULL_SCREEN_INTENT` to your Android manifest, because sleep tracking does not use them. If your app uses either one, for example for an alarm screen, declare it in your own manifest.
+Version 2.1.1 no longer adds `SYSTEM_ALERT_WINDOW` and `USE_FULL_SCREEN_INTENT` to your Android manifest, because sleep tracking does not use them. If your app uses either one, for example for an alarm screen, declare it in your own manifest.
 
-The unreleased Android 3.3.3 update restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
+The Android 3.3.3 update in 2.1.1 restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
 
 1.2.0 already contained the breaking v2 API; 2.0.0 is the semver-correct release of that API.
 
@@ -152,7 +152,7 @@ check for surviving tracking
 → start tracking only when idle
 ```
 
-This example targets the unreleased bridge. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
+This example targets 2.1.1 or later. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
 
 ```tsx
 import { useEffect, useRef, useState } from "react";
