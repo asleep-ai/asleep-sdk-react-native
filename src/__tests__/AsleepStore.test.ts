@@ -1547,6 +1547,13 @@ describe("a stopped recorder whose session is still open", () => {
     expect(useAsleepStore.getState().error).toBe(dead);
   });
 
+  it("keeps the signal when the same failure is reported twice", () => {
+    die();
+    mockEmitter.__emit("onTrackingFailed", { code: "INTERRUPTION_RECOVERY_FAILED", sdkCode: 11007 });
+    asleepActions.clearError();
+    expect(useAsleepStore.getState().error?.category).toBe("recordingDead");
+  });
+
   it("keeps the error when the app calls clearError", () => {
     const dead = die();
     asleepActions.clearError();

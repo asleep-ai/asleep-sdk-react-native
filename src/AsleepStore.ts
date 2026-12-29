@@ -1147,7 +1147,7 @@ const transitionForEvent = (
             didClose: false,
             trackingStartTime: null,
             // A start that failed on audio never created a session to close.
-            ...(hasSession ? { deadRecording: error } : {}),
+            ...(hasSession || state.deadRecording ? { deadRecording: error } : {}),
           },
           log: `[onTrackingError] error: ${error.message}`,
         };
