@@ -10,7 +10,7 @@
 
 ## 1. 전체 수명 주기
 
-아래는 미출시 브리지 기준입니다. 2.1.0에서는 Android 복원 직후 재초기화가 진행 중인 세션을 닫을 수 있습니다.
+아래는 2.1.1 이상 기준입니다. 2.1.0에서는 Android 복원 직후 재초기화가 진행 중인 세션을 닫을 수 있습니다.
 
 ```text
 앱 시작
@@ -118,7 +118,7 @@ await asleep.setup({
 
 오프라인에서는 13000 실패가 도착하기까지 약 1.5-3분이 걸릴 수 있으므로, setup이 끝날 때까지 tracking 조작을 비활성화하세요.
 
-Android에서 `setup()`은 등록과 setup이 끝난 뒤 resolve되고, 실패하면 reject됩니다. iOS에서 `setup()`은 native 호출이 시작되면 반환되며 등록이 끝나기 전에 `isSetupComplete`가 `true`가 될 수 있습니다. `setup()` 호출 전에 `onSetupDidComplete`와 `onSetupDidFail`을 등록하고 둘 중 하나를 기다리세요. 도착하기 전에 `setup()`을 다시 호출하지 마세요. native SDK는 실행 중인 setup이 있으면 두 번째 `setup()`을 무시하고 callback도 보내지 않습니다.
+`setup()`은 등록과 setup이 끝난 뒤 resolve되고, 실패하면 reject됩니다. 그 전까지 `isSetupComplete`는 `false`입니다. `setup()`이 실패하면 측정을 시작하지 마세요. 이전 등록 정보가 남아 있어 이전 기기로 session이 기록될 수 있습니다. 이미 `onSetupDidComplete`와 `onSetupDidFail`을 받고 있는 앱에는 두 이벤트가 계속 전달됩니다.
 
 ## 2. 권한과 Android 배터리 최적화
 
@@ -256,7 +256,7 @@ async function handleTrackingPress() {
 
 종료 콜백이 60초 내에 오지 않거나 종료 오류가 발생하면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 상태를 재확인하세요. 정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
 
-버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
+버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. session이 닫힐 때까지 `error`는 이 값을 유지하고 `startTracking()`은 `INVALID_STATE`로 실패합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
 
 ## 6. 플랫폼 차이와 복구
 
@@ -274,56 +274,24 @@ async function handleTrackingPress() {
 - `resumeTracking()`은 iOS 전용이며 Android에서는 `UNSUPPORTED_PLATFORM`을 throw합니다.
 - `requestAnalysis()` Promise는 `{ status: "requested", timestamp }` acknowledgment를 반환하고 실제 결과는 `onAnalysisResult` 이벤트로 도착합니다.
 
-iOS에서 `isRecoveryRequired === true`이고 앱이 foreground로 돌아오면 중복 호출을 막으며 `resumeTracking()`을 호출하세요. Promise 성공만으로 복구 완료로 판단하지 않습니다. 다음 audio upload가 성공해야 `isRecoveryRequired`가 `false`로 바뀝니다.
+iOS SDK는 중단이 끝나면 스스로 녹음을 재개합니다. `isRecoveryRequired === true`는 iOS가 백그라운드에서 마이크를 다시 켜지 못했다는 뜻입니다. 로컬 알림 등으로 사용자에게 앱을 열도록 안내하세요. 앱이 foreground로 돌아오면 SDK가 녹음을 재개합니다. 네이티브 SDK 공식 문서는 [`resumeTracking()`을 직접 호출하지 않기를 권장](https://docs-en.asleep.ai/docs/ios-sleep-tracking-manager)합니다.
 
-```tsx
-import { useEffect, useRef } from "react";
-import { AppState, Platform } from "react-native";
-import type { AsleepPublicApi } from "react-native-asleep";
-
-export function useIosRecovery(asleep: AsleepPublicApi) {
-  const resumeInFlight = useRef(false);
-
-  useEffect(() => {
-    if (Platform.OS !== "ios") return;
-
-    const resumeIfNeeded = (appState: string) => {
-      if (
-        appState !== "active" ||
-        !asleep.isRecoveryRequired ||
-        resumeInFlight.current
-      ) {
-        return;
-      }
-
-      resumeInFlight.current = true;
-      void asleep
-        .resumeTracking()
-        .catch(() => {
-          // 분류된 실패는 asleep.error에서도 확인할 수 있습니다.
-        })
-        .finally(() => {
-          resumeInFlight.current = false;
-        });
-    };
-
-    resumeIfNeeded(AppState.currentState);
-    const subscription = AppState.addEventListener("change", resumeIfNeeded);
-
-    return () => subscription.remove();
-  }, [asleep.isRecoveryRequired, asleep.resumeTracking]);
-}
-```
+foreground로 돌아온 것만으로 복구 완료로 판단하지 마세요. 다음 audio upload가 성공해야 `isRecoveryRequired`가 `false`로 바뀝니다.
 
 ### 오류 category별 처리
 
 | `error.category` | native 상태 | 앱 처리 |
 |---|---|---|
-| `recoveryRequired` | session은 살아 있고 foreground 복구 필요 | iOS foreground에서 `resumeTracking()`, 이후 upload로 복구 확인 |
+| `recoveryRequired` | session은 살아 있고 foreground 복구 필요 | 사용자에게 앱을 열도록 안내하고, 이후 upload로 복구 확인 |
 | `recordingDead` | recorder는 종료됐지만 session은 열려 있음 | `stopTracking()` 성공 후 새 측정 |
-| `terminal` | session이 종료됐으며 close 이벤트가 오지 않을 수 있음 | 앱의 기존 session 상태를 정리하고 새 측정 |
-| `transient` | session이 유지됨 | 측정을 유지하고 이후 upload와 상태 관찰 |
+| `terminal` | 측정이 종료됐으며 close 이벤트가 오지 않을 수 있음 | 앱의 기존 session 상태를 정리하고 `initAsleepConfig()`를 다시 호출한 뒤 새 측정 |
+| `transient` | session이 유지됨 | 측정을 유지하고 이후 upload와 상태 관찰. `sdkCode` 11005는 마이크 입력이 무음이라는 뜻이며, 소리가 돌아오면 SDK가 오류를 지움 |
 | `unknown` | 분류되지 않음 | 정상으로 가정하지 말고 오류 전체를 기록 |
+
+iOS에는 다른 `terminal` 오류와 다르게 동작하는 두 경우가 있습니다.
+
+- **`sdkCode` 24000-24500:** 종료 요청이 실패했습니다. 녹음은 끝났지만 서버가 종료를 확인하지 않았으므로 `didClose`는 `false`로 남습니다.
+- **측정 중 `sdkCode` 11008:** 저장 공간이 부족합니다. SDK가 session을 닫아 `didClose`가 `true`가 될 때까지 `isTracking`은 `true`입니다. 그때까지의 녹음은 보존됩니다. 사용자에게 저장 공간 확보를 안내하세요.
 
 문자열 message나 iOS enum 순번이 아니라 `error.code`와 `error.category`로 분기하세요. native SDK의 문서화된 숫자 코드가 필요하면 `error.sdkCode`를 사용합니다. 원본 오류는 `error.cause`에 보존됩니다.
 
@@ -331,7 +299,7 @@ export function useIosRecovery(asleep: AsleepPublicApi) {
 
 ### 실시간 분석
 
-`requestAnalysis()`의 Promise 반환 형태는 플랫폼마다 다르지만, reactive `analysisResult`는 두 플랫폼 모두 `onAnalysisResult` 이벤트만 갱신합니다. 앱의 공통 UI는 Promise 결과보다 `analysisResult`를 구독하는 편이 안전합니다.
+`requestAnalysis()`의 Promise 반환 형태는 플랫폼마다 다르지만, reactive `analysisResult`는 두 플랫폼 모두 `onAnalysisResult` 이벤트만 갱신합니다. 앱의 공통 UI는 Promise 결과보다 `analysisResult`를 구독하는 편이 안전합니다. 새 측정을 시작하면 `analysisResult`가 비워지고, 이전 session의 늦은 결과는 무시됩니다.
 
 | 플랫폼 | `requestAnalysis()` 반환 | 공통 상태 갱신 |
 |---|---|---|
@@ -361,7 +329,7 @@ wrapper는 bridge 호출 전에 native와 같은 범위를 검증하고 `INVALID
 | `deleteSession(sessionId)` | session 삭제 완료 |
 | `reanalyze(sessionId, options?)` | 서버가 재분석 요청을 수락하면 resolve. 결과는 `getReport()`로 polling |
 
-모든 조회 실패는 `AsleepError`로 throw됩니다. 네이티브 코드가 리포트 payload 없이 resolve하면 wrapper가 `REPORT_NOT_FOUND`를 생성하지만, 플랫폼 SDK의 실패는 Android의 `REPORT_ERROR`처럼 다른 `AsleepError.code`로 도착할 수 있습니다. 모든 리포트 오류를 일괄 재시도하지 마세요. 앱이 실제로 확인한 미생성 리포트 조건만 제한적으로 재시도하고, 네트워크·인증을 비롯한 다른 실패는 그대로 노출해야 합니다.
+모든 조회 실패는 `AsleepError`로 throw됩니다. 네이티브 코드가 리포트 payload 없이 resolve하면 wrapper가 `REPORT_NOT_FOUND`를 생성하지만, 플랫폼 SDK의 실패는 `code`가 `REPORT_ERROR`이고 문서화된 네이티브 코드는 `sdkCode`에 담깁니다. 모든 리포트 오류를 일괄 재시도하지 말고 [iOS](https://docs-en.asleep.ai/docs/ios-error-codes)와 [Android](https://docs-en.asleep.ai/docs/android-error-codes) 오류 표의 `sdkCode`로 분기하세요. 앱이 실제로 확인한 미생성 리포트 조건만 제한적으로 재시도하고, 네트워크·인증을 비롯한 다른 실패는 그대로 노출해야 합니다.
 
 `getReportList()`는 현재 native SDK에서 최대 100개를 반환하며 별도 pagination API는 없습니다. 날짜는 `YYYY-MM-DD` 형식으로 전달하세요.
 
@@ -409,7 +377,7 @@ wrapper는 bridge 호출 전에 native와 같은 범위를 검증하고 `INVALID
 - [ ] Android 복원 시 신규 가입 없이 동일 세션에서 업로드가 이어지는지 확인
 - [ ] 활성 session에서 `startTracking()`을 중복 호출하지 않는지 확인
 - [ ] Android 앱 process 종료 후 foreground service session 복원
-- [ ] iOS 오디오 중단 후 foreground `resumeTracking()`과 다음 upload 확인
+- [ ] iOS 오디오 중단 후 foreground 복귀 시 자동 재개와 다음 upload 확인
 - [ ] `recordingDead`에서 `stopTracking()` 후 새 측정
 - [ ] `terminal`, `transient`, `unknown` 오류 분기 확인
 - [ ] listener와 `Asleep.initialize()` teardown 누락이 없는지 확인

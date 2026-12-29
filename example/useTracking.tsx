@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Platform } from "react-native";
+import * as FileSystem from "expo-file-system";
 import { useAsleep, type AsleepSession } from "../src";
 import { create } from "zustand";
 
+// The native guides require reusing the issued user ID. This sample has one
+// account; a production host must store one ID per account and environment.
+const USER_ID_FILE = `${FileSystem.documentDirectory}asleep-user-id`;
+
+const loadUserId = async () => {
+  const { exists } = await FileSystem.getInfoAsync(USER_ID_FILE);
+  return exists ? FileSystem.readAsStringAsync(USER_ID_FILE) : null;
+};
+
 // Zustand store interface
 interface TrackingState {
-  shouldStopTracking: boolean;
   reportList: AsleepSession[];
   trackingStartTime: number | null;
   astId: string | null;
 
   // Actions
-  setShouldStopTracking: (should: boolean) => void;
   setReportList: (list: AsleepSession[]) => void;
   setTrackingStartTime: (time: number | null) => void;
   setAstId: (id: string | null) => void;
@@ -20,13 +28,11 @@ interface TrackingState {
 // Create Zustand store
 const useTrackingStore = create<TrackingState>((set) => ({
   // Initial state
-  shouldStopTracking: false,
   reportList: [],
   trackingStartTime: null,
   astId: null,
 
   // State update functions
-  setShouldStopTracking: (should) => set({ shouldStopTracking: should }),
   setReportList: (list) => set({ reportList: list }),
   setTrackingStartTime: (time) => set({ trackingStartTime: time }),
   setAstId: (id) => set({ astId: id }),
@@ -62,11 +68,9 @@ export const useTracking = () => {
 
   // Use Zustand store
   const {
-    shouldStopTracking,
     reportList,
     trackingStartTime,
     astId,
-    setShouldStopTracking,
     setReportList,
     setTrackingStartTime,
     setAstId,
@@ -93,15 +97,29 @@ export const useTracking = () => {
     }
   }, [isTracking]);
 
+  // After an error that stops the SDK, the native guides require starting again
+  // from initAsleepConfig.
+  const needsInit = useRef(false);
+  useEffect(() => {
+    if (error?.category === "terminal") needsInit.current = true;
+  }, [error]);
+
   // Set astId
   useEffect(() => {
     if (asleepUserId) {
       console.log("asleepUserId (astId):", asleepUserId);
       setAstId(asleepUserId);
+      FileSystem.writeAsStringAsync(USER_ID_FILE, asleepUserId).catch((error) =>
+        console.error("Failed to save the user ID:", error)
+      );
     }
   }, [asleepUserId]);
 
+  const starting = useRef(false);
   const startTrackingWrapper = async () => {
+    // Permission checks and initialization run before isTracking changes.
+    if (starting.current) return;
+    starting.current = true;
     try {
       if (isSetupInProgress) {
         console.log(
@@ -123,18 +141,21 @@ export const useTracking = () => {
           );
           return;
         }
+        if (needsInit.current && !(await initSDK())) return;
         await startTracking({ "android": { "notification": { "title": "Asleep Tracking", "text": "Look at the useTracking code to change!" } } });
         setTrackingStartTime(Date.now());
         console.log("🐤 Tracking started");
       }
     } catch (error: any) {
-      setShouldStopTracking(true);
-      stopTracking();
+      // startTracking() leaves nothing to stop when it rejects. Stopping here
+      // could end a recording that is already running.
       console.error("startTrackingWrapper error:", error);
       Alert.alert(
         "Error",
         `Failed to start tracking: ${error?.message || String(error)}`
       );
+    } finally {
+      starting.current = false;
     }
   };
 
@@ -170,23 +191,21 @@ export const useTracking = () => {
     }
   };
 
-  const initSDK = async (preferredAstId?: string) => {
+  const initSDK = async (preferredAstId?: string): Promise<boolean> => {
     try {
-      const _astId = preferredAstId || astId;
+      const _astId = preferredAstId || astId || (await loadUserId());
       console.log("initSDK astId:", _astId);
 
       if (isSetupInProgress) {
         console.log("🐤 Setup is already in progress.");
-        return;
+        return false;
       }
 
       const { hasActiveSession } = await checkAndRestoreTracking();
-      // This sample stores identity only in memory. A production host must
-      // load the saved owner for this account before restoring configuration.
       if (hasActiveSession && (Platform.OS === "ios" || !_astId)) {
         attemptedSetup.current = false;
         setDeferred(true);
-        return;
+        return false;
       }
 
       // IMPORTANT: Check battery optimization on BOTH platforms
@@ -227,7 +246,9 @@ export const useTracking = () => {
         userId: _astId ?? undefined,
       });
 
+      needsInit.current = false;
       console.log("🐤 SDK initialized successfully");
+      return true;
     } catch (error: any) {
       console.error("initSDK error:", error);
       Alert.alert(
@@ -235,6 +256,7 @@ export const useTracking = () => {
         `Failed to initialize SDK: ${error?.message || String(error)}`,
         [{ text: "Cancel" }, { text: "Retry", onPress: () => void initSDK(preferredAstId) }]
       );
+      return false;
     }
   };
 
@@ -296,7 +318,6 @@ export const useTracking = () => {
     getAverageReport,
     reportList,
     fetchReportList,
-    shouldStopTracking,
     trackingStartTime,
     astId,
     checkPermissionAndStartTracking,

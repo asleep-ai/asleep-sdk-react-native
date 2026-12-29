@@ -32,7 +32,7 @@ flowchart LR
 
 Three rules prevent most integration failures:
 
-1. Check for surviving tracking before configuration. These instructions require the unreleased native bridge. In 2.1.0, initializing after Android process loss may close a live session.
+1. Check for surviving tracking before configuration. These instructions require 2.1.1 or later. In 2.1.0, initializing after Android process loss may close a live session.
 2. Request runtime permissions only from a user action. `startTracking()` checks permissions but does not request them.
 3. Treat the SDK state as native facts. Keep product workflow, persistence, timers, retries, UI, and analytics in the app.
 
@@ -194,7 +194,7 @@ Values are sent untrimmed. Invalid values and unknown fields reject with `INVALI
 
 Offline, a 13000 failure can take about 1.5-3 minutes to arrive; keep tracking controls disabled until setup finishes.
 
-On Android, `setup()` resolves after registration and setup complete, and rejects with the failure. On iOS, `setup()` returns once the native call starts and `isSetupComplete` can turn `true` before registration finishes. Register `onSetupDidComplete` and `onSetupDidFail` before calling `setup()` and wait for one of them. Do not call `setup()` again before it arrives: the native SDK ignores a second `setup()` while one is running and sends no callback.
+`setup()` resolves after registration and setup complete, and rejects with the failure. `isSetupComplete` stays `false` until then. Do not start tracking after a failed `setup()`: a previous registration remains stored, so the session could be recorded with the previous device. `onSetupDidComplete` and `onSetupDidFail` still arrive for apps that already listen for them.
 
 ## 4. Check prerequisites and start
 
@@ -240,7 +240,7 @@ async function handleTrackingPress() {
 
 When Android opens battery settings, the result only means the settings flow was requested. Recheck `checkBatteryOptimization()` after the app returns and let the user retry. `startTracking()` performs its own Android exemption check and throws `BATTERY_NOT_EXEMPTED` if the device is still not exempted.
 
-Use the same `shouldStop` predicate for the primary button label and action. In the `recordingDead` state, `isTracking` is `false` but the native session is still open, so the app must stop that session instead of starting another one.
+Use the same `shouldStop` predicate for the primary button label and action. In the `recordingDead` state, `isTracking` is `false` but the native session is still open, so the app must stop that session instead of starting another one. Until it closes, `error` keeps the `recordingDead` value and `startTracking()` rejects with `INVALID_STATE`.
 
 On Android 13 and later, `requestRequiredPermissions()` also requests notification permission for foreground-service visibility. Its boolean result reflects microphone-side permissions, matching `hasRequiredPermissions()`; notification denial alone does not prevent tracking.
 
@@ -264,7 +264,7 @@ The app owns permission-denied screens, settings guidance, retry buttons, and an
 | `idle` | No projected live tracking session |
 | `tracking` | Tracking is active |
 | `paused` | The live native session is interrupted |
-| `recoveryRequired` | The live iOS session needs an explicit foreground resume |
+| `recoveryRequired` | The live iOS session resumes after the user opens the app |
 
 `isTracking` is derived from `status` and is `true` for `tracking`, `paused`, and `recoveryRequired`. Do not store a competing app boolean for the same fact.
 
@@ -278,7 +278,7 @@ The SDK does not expose wall-clock tracking duration. Store a start timestamp in
 | Cold restoration | `checkAndRestoreTracking()` reconnects the live service | Only a JS reload can retain the native manager |
 | Battery prerequisite | Exemption is required and checked again by `startTracking()` | Check resolves as exempted |
 | Runtime permissions | Microphone; notification is also requested on API 33+ | Microphone |
-| Interruption recovery | `resumeTracking()` is unsupported | `resumeTracking()` is available |
+| Interruption recovery | `resumeTracking()` is unsupported | Automatic; a background failure needs the app in the foreground |
 | `requestAnalysis()` promise | Full analysis payload | `{ status: "requested", timestamp }` acknowledgement |
 | Reactive analysis | `onAnalysisResult`, normalized to camelCase | `onAnalysisResult` |
 
@@ -290,49 +290,11 @@ Test cold restoration by starting tracking, terminating the app process without 
 
 ### iOS interruption recovery
 
-A phone call, audio-session conflict, or failed background activation can interrupt recording. When `isRecoveryRequired` is `true`, call `resumeTracking()` after the app enters the foreground.
+A phone call, audio-session conflict, or failed background activation can interrupt recording. The iOS SDK resumes by itself when the interruption ends.
 
-Use an app-owned in-flight guard so repeated foreground events do not issue concurrent resume calls:
+`isRecoveryRequired` means iOS refused to restart the microphone in the background. Notify the user, for example with a local notification, to open the app. The SDK resumes recording when the app returns to the foreground. The native SDK documentation [recommends not calling `resumeTracking()` yourself](https://docs-en.asleep.ai/docs/ios-sleep-tracking-manager).
 
-```tsx
-import { useEffect, useRef } from "react";
-import { AppState } from "react-native";
-import { useAsleep } from "react-native-asleep";
-
-export function useAsleepForegroundRecovery() {
-  const asleep = useAsleep();
-  const resumeInFlight = useRef(false);
-
-  useEffect(() => {
-    const resumeIfNeeded = (appState: string) => {
-      if (
-        appState !== "active" ||
-        !asleep.isRecoveryRequired ||
-        resumeInFlight.current
-      ) {
-        return;
-      }
-
-      resumeInFlight.current = true;
-      void asleep
-        .resumeTracking()
-        .catch(() => {
-          // The classified failure is available reactively as asleep.error.
-        })
-        .finally(() => {
-          resumeInFlight.current = false;
-        });
-    };
-
-    resumeIfNeeded(AppState.currentState);
-    const subscription = AppState.addEventListener("change", resumeIfNeeded);
-
-    return () => subscription.remove();
-  }, [asleep.isRecoveryRequired, asleep.resumeTracking]);
-}
-```
-
-A resolved `resumeTracking()` promise means the resume request was accepted; it does not prove audio upload has recovered. The SDK keeps `status === "recoveryRequired"` until a later successful upload changes it back to `"tracking"`.
+The status stays `"recoveryRequired"` until a later successful upload changes it back to `"tracking"`. Returning to the foreground alone does not prove that recording recovered.
 
 `resumeTracking()` is iOS-only and throws `UNSUPPORTED_PLATFORM` on Android.
 
@@ -361,15 +323,20 @@ Tracking-runtime failures carry an objective recovery classification:
 
 | `error.category` | Native state | Required integration behavior |
 |---|---|---|
-| `terminal` | The session is already gone and a separate close event may not follow | Clear app-owned live-session state and allow a new session |
+| `terminal` | Tracking has ended and a separate close event may not follow | Clear app-owned live-session state and call `initAsleepConfig()` again before a new session |
 | `recordingDead` | The recorder stopped, but the native session remains open | Call `stopTracking()` to close it, then start a new session |
-| `recoveryRequired` | The iOS session remains live | Call `resumeTracking()` in the foreground and wait for a successful upload |
-| `transient` | The session survived | Keep tracking and observe later state/events |
+| `recoveryRequired` | The iOS session remains live | Ask the user to open the app and wait for a successful upload |
+| `transient` | The session survived | Keep tracking and observe later state/events. `sdkCode` 11005 means the microphone reads silence; the SDK clears it when sound returns |
 | `unknown` | Not safely classified | Record the error and do not assume tracking is healthy |
 
 Only tracking-runtime failures are guaranteed to have `category`; precondition, setup, permission, report, and other action errors may leave it undefined. Use the stable `code` for action-specific behavior.
 
 Do not call `stopTracking()` only because `isTracking` became `false`: terminal failures already closed their session. The demonstrated exception is `recordingDead`, where `isTracking` is false but `stopTracking()` is required because native recording stopped without closing the session.
+
+Two iOS failures differ from other `terminal` errors:
+
+- **`sdkCode` 24000-24500:** the close request failed. Recording has ended, but `didClose` stays `false` because the server did not confirm the close.
+- **`sdkCode` 11008 while tracking:** storage ran out. `isTracking` stays `true` until the SDK closes the session and `didClose` becomes `true`. The recording up to that point is kept. Ask the user to free storage.
 
 Forward the `AsleepError` itself to observability so `cause`, `sdkCode`, and `caseName` remain available. The app decides log severity; the SDK only reports the recovery fact.
 
@@ -379,7 +346,7 @@ Forward the `AsleepError` itself to observability so `cause`, `sdkCode`, and `ca
 
 To analyze only part of the recording, pass `stopTracking({ analysisRange: { start, end } })`. The wrapper rejects `INVALID_ARGUMENT` before any native call unless both bounds are valid `Date` objects and `start` is at least one whole second before `end`; the native SDKs would otherwise drop the range and report the failure only after the stop promise resolved. The rest of the stop flow and state handling are identical to a plain stop. A range that passes this check can still be ignored by the server, which then analyzes the full session without notifying the app. Keep the range inside the measured session: a range that starts before the native session start was verified on devices to produce no analyzed data (`missing_data_ratio` 1.0) and later `reanalyze()` then fails with 30410, so do not use an app-side timestamp taken before `startTracking()` resolved. Which window to send (for example, from an in-bed time the user confirmed) is app policy.
 
-Report generation may lag behind session close. The wrapper produces `REPORT_NOT_FOUND` when native code resolves without a report payload, but platform SDK failures can arrive under another `AsleepError.code` such as Android `REPORT_ERROR`. Do not blanket-retry every report failure. Until all native not-found codes are normalized by the wrapper, choose retry behavior only for error cases the app has explicitly verified; keep network, authentication, and other failures visible.
+Report generation may lag behind session close. The wrapper produces `REPORT_NOT_FOUND` when native code resolves without a report payload, but platform SDK failures arrive with `code` `REPORT_ERROR` and the documented native code in `sdkCode`. Do not blanket-retry every report failure. Branch on `sdkCode` using the [iOS](https://docs-en.asleep.ai/docs/ios-error-codes) and [Android](https://docs-en.asleep.ai/docs/android-error-codes) tables, and choose retry behavior only for error cases the app has explicitly verified; keep network, authentication, and other failures visible.
 
 Report APIs:
 
@@ -436,7 +403,7 @@ export function useLiveSleepAnalysis() {
 }
 ```
 
-Android snake_case event payloads are normalized to camelCase before they reach `analysisResult`.
+Android snake_case event payloads are normalized to camelCase before they reach `analysisResult`. Starting a new session clears `analysisResult`, and a late result from an earlier session is ignored.
 
 ## 10. Keep optional product features outside the SDK
 
@@ -466,7 +433,7 @@ Integrate them around SDK state and events. Their failure should not silently sk
 - [ ] On iOS, trigger an audio interruption and verify foreground recovery through a later upload.
 - [ ] Verify each handled error category against its documented action.
 - [ ] Verify `recordingDead` closes the remaining native session before restart.
-- [ ] Verify a terminal failure does not wait for or synthesize a second close event.
+- [ ] Verify a terminal failure does not wait for or synthesize a second close event. The exception is iOS 11008 while tracking, which is followed by a close.
 - [ ] Stop tracking and verify the app distinguishes a pending report from network, authentication, and other failures on both platforms.
 - [ ] Verify analysis UI from `analysisResult` on both platforms.
 - [ ] Run a full-night-length session on representative physical iOS and Android devices.

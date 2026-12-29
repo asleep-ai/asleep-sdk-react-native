@@ -20,7 +20,7 @@ Sleep tracking for React Native and Expo apps, powered by Asleep's AI technology
 |---|---|
 | React Native | 0.74 |
 | React | 18.2 |
-| iOS deployment target | 14.0 |
+| iOS deployment target | 15.0 |
 | Android `minSdkVersion` | 24 |
 
 The example app is currently verified with React Native 0.79.2, Expo 53, React 19.0.0, and Android compile/target SDK 34.
@@ -29,7 +29,7 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 
 | react-native-asleep | iOS SDK | Android SDK |
 |---|---|---|
-| Unreleased | 3.3.3 | 3.3.3 |
+| 2.1.1 | 3.3.3 | 3.3.3 |
 | 2.1.0 | 3.3.3 | 3.3.1 |
 | 2.0.0 | 3.3.2 | 3.3.1 |
 | 1.0.17 – 1.2.0 | 3.2.0 | 3.2.1 |
@@ -37,7 +37,9 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
-The unreleased Android 3.3.3 update restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
+Version 2.1.1 no longer adds `SYSTEM_ALERT_WINDOW` and `USE_FULL_SCREEN_INTENT` to your Android manifest, because sleep tracking does not use them. If your app uses either one, for example for an alarm screen, declare it in your own manifest.
+
+The Android 3.3.3 update in 2.1.1 restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
 
 1.2.0 already contained the breaking v2 API; 2.0.0 is the semver-correct release of that API.
 
@@ -150,7 +152,7 @@ check for surviving tracking
 → start tracking only when idle
 ```
 
-This example targets the unreleased bridge. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
+This example targets 2.1.1 or later. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
 
 ```tsx
 import { useEffect, useRef, useState } from "react";
@@ -265,7 +267,7 @@ Persist any newly issued `userId` for the account. Await `initAsleepConfig()` ra
 
 `stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending start and up to two seconds for a final liveness probe.
 
-The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session.
+The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session. Until the session closes, `error` keeps this value and `startTracking()` rejects with `INVALID_STATE`.
 
 For ODA (On-Device Analysis), `setup()` is the configuration entry point for a new ODA session. This Quick Start documents service mode; `setup()` cannot run while a restored session is tracking.
 
@@ -319,7 +321,7 @@ Behavior as of iOS SDK 3.3.3 and Android SDK 3.3.1:
 - A different identifier creates a new product on the server, which may be billable. Use the device's real serial number or MAC address, and never send placeholder or test values with production credentials.
 - Changing the `apiKey` or `appId` drops the stored credential, and the next `setup()` with `productInfo` registers again.
 - Registration blocks `setup()`. A failure fails the whole setup with code `SETUP_FAILED` and `error.sdkCode` 13400 (rejected: a 4xx other than 429, or failed input checks; fix the input or the contract) or 13000 (network, 5xx, 429, or an unreadable response; retry later). The SDK retries network failures, 5xx and 429 after 2, 4 and 8 seconds before reporting 13000. Offline, the failure can take about 1.5-3 minutes to arrive. After a failure the native SDK is left unconfigured and `setup()` can be called again.
-- On Android, `setup()` resolves after registration and setup complete. On iOS, `setup()` returns once the native call starts, and `isSetupComplete` can be `true` before registration finishes. Wait for `onSetupDidComplete` or `onSetupDidFail` through `addEventListener()` before starting tracking, and do not call `setup()` again until one arrives: the native SDK ignores a second `setup()` while one is running, without a callback.
+- `setup()` resolves after registration and setup complete, and rejects when they fail. `isSetupComplete` stays `false` until then. Do not start tracking after a failure: the session could be recorded with the previously registered device. A second `setup()` while one is running rejects with `OPERATION_IN_PROGRESS`.
 
 ### `useAsleep()`
 
@@ -332,10 +334,10 @@ Important state:
 | `status` | `"idle"`, `"tracking"`, `"paused"`, or `"recoveryRequired"` |
 | `isTracking` | `true` for every status except `"idle"` |
 | `isTrackingPaused` | The native session is temporarily interrupted |
-| `isRecoveryRequired` | iOS needs an explicit foreground `resumeTracking()` |
+| `isRecoveryRequired` | iOS cannot resume recording until the user opens the app |
 | `isSetupComplete` | SDK configuration completed |
 | `sessionId`, `userId` | Current native identifiers |
-| `analysisResult`, `isAnalyzing` | Latest analysis event and request state |
+| `analysisResult`, `isAnalyzing` | Latest analysis of the current session and request state. A new start clears the previous result |
 | `error` | The latest `AsleepError`, or `null` |
 
 Important actions:
@@ -429,9 +431,9 @@ Use `code` for stable machine branching and `message` for display. Runtime track
 
 | Category | Meaning |
 |---|---|
-| `terminal` | The native session is already gone |
+| `terminal` | Tracking has ended. Call `initAsleepConfig()` again before the next start |
 | `recordingDead` | Recording stopped but the native session remains open |
-| `recoveryRequired` | The live iOS session needs a foreground resume |
+| `recoveryRequired` | The iOS session is live and resumes when the app returns to the foreground |
 | `transient` | The native session survived the failure |
 | `unknown` | The failure is not classified; do not assume it is recoverable |
 

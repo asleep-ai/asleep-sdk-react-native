@@ -5,7 +5,7 @@ Pod::Spec.new do |s|
   s.description    = 'A sample project description'
   s.author         = ''
   s.homepage       = 'https://docs.expo.dev/modules/'
-  s.platforms      = { :ios => '14', :tvos => '14' }
+  s.platforms      = { :ios => '15.0', :tvos => '14' }
   s.source         = { git: 'https://github.com/asleep-ai/asleep-sdk-react-native' }
   s.static_framework = true
 

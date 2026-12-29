@@ -1,6 +1,7 @@
 package ai.asleep.reactnative
 
 import ai.asleep.asleepsdk.Asleep
+import ai.asleep.asleepsdk.AsleepErrorCode
 import ai.asleep.asleepsdk.data.AsleepConfig
 import ai.asleep.asleepsdk.data.Gender
 import ai.asleep.asleepsdk.data.ProductInfo
@@ -48,6 +49,7 @@ import android.util.Log
 import android.os.PowerManager
 import android.provider.Settings
 import android.net.Uri
+import android.util.Patterns
 import java.util.Date
 import java.util.concurrent.atomic.AtomicReference
 import android.os.Handler
@@ -72,6 +74,8 @@ class AsleepModule : Module() {
     // "appId:<id>". Keys the reconnect short-circuit for both auth modes.
     private var savedCredentialId: String? = null
     private var savedUserId: String? = null
+    // The most recent initAsleepConfig call. An answer for an older call is ignored.
+    @Volatile private var currentInit: Any? = null
 
     val trackingState: LiveData<TrackingState> get() = _trackingState
     private var _trackingState = MutableLiveData(TrackingState.STATE_TRACKING_STOPPED)
@@ -83,6 +87,10 @@ class AsleepModule : Module() {
         private val START_REFUSALS = setOf(10000, 10001, 11001, 11002, 11008)
 
         public const val MICROPHONE_PERMISSION_REQUEST_CODE = 1001
+
+        // The SDK ignores initAsleepConfig without a callback while it is initializing,
+        // starting or stopping (Asleep.kt:484-487, 3.3.3). iOS uses the same limit.
+        private const val INIT_RESPONSE_TIMEOUT_MS = 60_000L
 
         // Error codes for which Android SDK 3.2.x-3.3.1 AsleepCore.onErrorCodeReceived tears
         // the session down and fires BOTH onFail and onFinish (dual dispatch). Only
@@ -182,6 +190,7 @@ class AsleepModule : Module() {
             // next initAsleepConfig() succeeds so per-user calls never run as the previous user.
             _asleepConfig = null
             _reportManager = null
+            currentInit = null
             val apiKey = credentials.apiKey
             val appId = credentials.appId
             val appSecret = credentials.appSecret
@@ -214,6 +223,11 @@ class AsleepModule : Module() {
                         sendEvent("onDebugLog", mapOf("message" to "Setup failed: $errorCode - $detail"))
                         rejectWithSdkCode(promise, "SETUP_FAILED", errorCode, "Setup failed: $errorCode - $detail")
                     }
+                }
+
+                if (!isUsableBaseUrl(baseUrl)) {
+                    setupListener.onFail(AsleepErrorCode.ERR_INVALID_URL, "Invalid URL format: $baseUrl")
+                    return@AsyncFunction
                 }
 
                 if (appId != null && appSecret != null) {
@@ -285,8 +299,15 @@ class AsleepModule : Module() {
                 _asleepConfig = null
                 _reportManager = null
 
+                val call = Any()
+                currentInit = call
+                val pending = AtomicReference<Promise?>(promise)
                 val configListener = object : Asleep.AsleepConfigListener {
                     override fun onSuccess(userId: String?, asleepConfig: AsleepConfig?) {
+                        if (currentInit !== call) {
+                            sendEvent("onDebugLog", mapOf("message" to "Ignored a user join for a superseded initAsleepConfig call"))
+                            return
+                        }
                         // Record the credential identity only once this init succeeded.
                         savedCredentialId = credentialId
                         if (userId != null) {
@@ -302,14 +323,14 @@ class AsleepModule : Module() {
                             _reportManager = Asleep.createReports(_asleepConfig)
                         } else {
                             sendEvent("onDebugLog", mapOf("message" to "AsleepConfig is null"))
-                            promise.reject("CONFIG_ERROR", "AsleepConfig is null", null)
+                            pending.getAndSet(null)?.reject("CONFIG_ERROR", "AsleepConfig is null", null)
                             return
                         }
 
                         sendEvent("onDebugLog", mapOf("message" to "AsleepConfig is not null"))
 
                         // Return userId in the response instead of just a success message
-                        promise.resolve(mapOf("userId" to (userId ?: "")))
+                        pending.getAndSet(null)?.resolve(mapOf("userId" to (userId ?: "")))
                         try {
                             sendEvent("onDebugLog", mapOf("message" to "Initialization successful with userId: $userId"))
                         } catch (e: Exception) {
@@ -319,11 +340,32 @@ class AsleepModule : Module() {
                     }
 
                     override fun onFail(errorCode: Int, detail: String) {
+                        if (currentInit !== call) {
+                            sendEvent("onDebugLog", mapOf("message" to "Ignored a user join failure for a superseded initAsleepConfig call"))
+                            return
+                        }
                         sendEvent("onDebugLog", mapOf("message" to "Initialization failed: $errorCode - $detail"))
                         sendEvent("onUserJoinFailed", mapOf("errorCode" to errorCode, "detail" to detail, "sdkCode" to errorCode))
-                        promise.reject("INITIALIZATION_FAILED", "Initialization failed: $errorCode - $detail", null)
+                        pending.getAndSet(null)?.let {
+                            rejectWithSdkCode(it, "INITIALIZATION_FAILED", errorCode, "Initialization failed: $errorCode - $detail")
+                        }
                     }
                 }
+
+                // The SDK reports an invalid URL but stays in its initializing state, so
+                // it would ignore every later call (Asleep.kt:493-499, 3.3.3).
+                if (!isUsableBaseUrl(baseUrl)) {
+                    configListener.onFail(AsleepErrorCode.ERR_INVALID_URL, "Invalid URL format: $baseUrl")
+                    return@AsyncFunction
+                }
+                // A late answer still configures the module unless a newer call has started.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    pending.getAndSet(null)?.reject(
+                        "INITIALIZATION_FAILED",
+                        "initAsleepConfig got no response from the SDK within 60 s",
+                        null
+                    )
+                }, INIT_RESPONSE_TIMEOUT_MS)
 
                 if (useToken) {
                     Asleep.initAsleepConfig(
@@ -385,6 +427,8 @@ class AsleepModule : Module() {
                 
                 sendEvent("onDebugLog", mapOf("message" to "Successfully restored connection to existing sleep tracking service"))
                 promise.resolve(true)
+
+                requestRestoredSessionId()
             } catch (e: Exception) {
                 isTracking = false
                 sendEvent("onDebugLog", mapOf("message" to "Error connecting to tracking service: ${e.message}"))
@@ -428,9 +472,16 @@ class AsleepModule : Module() {
                 val context = appContext.reactContext!!
                 val notificationTitle = notification?.get("title") as? String ?: "Sleep Tracking"
                 val notificationText = notification?.get("text") as? String ?: "Monitoring your sleep"
-                val notificationIcon = notification?.get("icon")?.let { iconName ->
-                    context.resources.getIdentifier(iconName as String, "drawable", context.packageName)
-                } ?: context.applicationInfo.icon
+                // getIdentifier returns 0 for an unknown name, and a foreground service
+                // notification without a valid icon cannot be shown.
+                val notificationIcon = (notification?.get("icon") as? String)
+                    ?.let { name ->
+                        listOf("drawable", "mipmap").firstNotNullOfOrNull { type ->
+                            context.resources.getIdentifier(name, type, context.packageName).takeIf { it != 0 }
+                        }
+                    }
+                    ?: context.applicationInfo.icon.takeIf { it != 0 }
+                    ?: android.R.drawable.ic_dialog_info
                 
                 if (isTracking || Asleep.isSleepTrackingAlive(context)) {
                     promise.reject("OPERATION_IN_PROGRESS", "Tracking is already active", null)
@@ -490,7 +541,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Report retrieval failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("REPORT_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "REPORT_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -521,7 +572,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Get report list failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("GET_REPORT_LIST_FAILED", errorMessage, null)
+                        rejectWithSdkCode(promise, "GET_REPORT_LIST_FAILED", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -549,7 +600,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Delete session failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("DELETE_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "DELETE_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -577,7 +628,7 @@ class AsleepModule : Module() {
                     override fun onFail(errorCode: Int, detail: String) {
                         val errorMessage = "Average report retrieval failed: errorCode=$errorCode, detail=$detail"
                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                        promise.reject("AVERAGE_REPORT_ERROR", errorMessage, null)
+                        rejectWithSdkCode(promise, "AVERAGE_REPORT_ERROR", errorCode, errorMessage)
                     }
                 })
             } catch (e: Exception) {
@@ -779,7 +830,7 @@ class AsleepModule : Module() {
                                     override fun onFail(errorCode: Int, detail: String) {
                                         val errorMessage = "Get current sleep data failed: errorCode=$errorCode, detail=$detail"
                                         sendEvent("onDebugLog", mapOf("message" to errorMessage))
-                                        promise.reject("ANALYSIS_ERROR", errorMessage, null)
+                                        rejectWithSdkCode(promise, "ANALYSIS_ERROR", errorCode, errorMessage)
                                     }
                                 })
                                 return@launch
@@ -864,6 +915,32 @@ class AsleepModule : Module() {
                 sendEvent("onDebugLog", mapOf("message" to "Error opening battery settings: ${e.message}"))
                 promise.reject("SETTINGS_ERROR", "Cannot open battery optimization settings", e)
             }
+        }
+    }
+
+    // Android 3.3.3 accepts a URL without a scheme (Patterns.WEB_URL), but OkHttp then
+    // throws on an SDK thread and crashes the app. An empty value means the default URL.
+    private fun isUsableBaseUrl(baseUrl: String?): Boolean =
+        baseUrl.isNullOrEmpty() ||
+            (Patterns.WEB_URL.matcher(baseUrl).matches() &&
+                (baseUrl.startsWith("https://", ignoreCase = true) || baseUrl.startsWith("http://", ignoreCase = true)))
+
+    // The SDK does not repeat onStart after a reconnect, and its onFinish for a terminal
+    // error has no session ID in this process (AsleepCore.kt, 3.3.3). The live analysis
+    // is the only public source of the ID.
+    private fun requestRestoredSessionId() {
+        try {
+            Asleep.getCurrentSleepData(object : Asleep.AsleepSleepDataListener {
+                override fun onSleepDataReceived(session: ai.asleep.asleepsdk.data.Session) {
+                    sendEvent("onAnalysisResult", session.serializeToMap())
+                }
+
+                override fun onFail(errorCode: Int, detail: String) {
+                    sendEvent("onDebugLog", mapOf("message" to "No session data after reconnecting: $errorCode - $detail"))
+                }
+            })
+        } catch (e: Exception) {
+            sendEvent("onDebugLog", mapOf("message" to "No session data after reconnecting: ${e.message}"))
         }
     }
 

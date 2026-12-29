@@ -256,7 +256,10 @@ export type TrackingConfig = {
     };
   };
   ios?: {
-    /** Additional AVAudioSession options appended to SDK defaults (mixWithOthers, allowBluetoothA2DP, defaultToSpeaker). Options reset on each startTracking() call. */
+    /**
+     * Additional AVAudioSession options appended to SDK defaults (mixWithOthers, allowBluetoothA2DP, defaultToSpeaker). Options reset on each startTracking() call.
+     * The native SDK ignores `allowBluetooth` (HFP) and always records with the built-in microphone.
+     */
     audioSessionOptions?: AudioSessionOption[];
   };
 };
