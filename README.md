@@ -37,6 +37,8 @@ Bundled native SDK versions. The React Native package follows its own semver; it
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
+The unreleased version no longer adds `SYSTEM_ALERT_WINDOW` and `USE_FULL_SCREEN_INTENT` to your Android manifest, because sleep tracking does not use them. If your app uses either one, for example for an alarm screen, declare it in your own manifest.
+
 The unreleased Android 3.3.3 update restores callback delivery and authentication after process loss. It migrates the SDK database to a dedicated filename. Test an in-place upgrade as well as a fresh install.
 
 1.2.0 already contained the breaking v2 API; 2.0.0 is the semver-correct release of that API.
@@ -265,7 +267,7 @@ Persist any newly issued `userId` for the account. Await `initAsleepConfig()` ra
 
 `stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending start and up to two seconds for a final liveness probe.
 
-The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session.
+The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session. Until the session closes, `error` keeps this value and `startTracking()` rejects with `INVALID_STATE`.
 
 For ODA (On-Device Analysis), `setup()` is the configuration entry point for a new ODA session. This Quick Start documents service mode; `setup()` cannot run while a restored session is tracking.
 
@@ -335,7 +337,7 @@ Important state:
 | `isRecoveryRequired` | iOS cannot resume recording until the user opens the app |
 | `isSetupComplete` | SDK configuration completed |
 | `sessionId`, `userId` | Current native identifiers |
-| `analysisResult`, `isAnalyzing` | Latest analysis event and request state |
+| `analysisResult`, `isAnalyzing` | Latest analysis of the current session and request state. A new start clears the previous result |
 | `error` | The latest `AsleepError`, or `null` |
 
 Important actions:

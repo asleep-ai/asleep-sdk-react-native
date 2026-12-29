@@ -15,13 +15,11 @@ const loadUserId = async () => {
 
 // Zustand store interface
 interface TrackingState {
-  shouldStopTracking: boolean;
   reportList: AsleepSession[];
   trackingStartTime: number | null;
   astId: string | null;
 
   // Actions
-  setShouldStopTracking: (should: boolean) => void;
   setReportList: (list: AsleepSession[]) => void;
   setTrackingStartTime: (time: number | null) => void;
   setAstId: (id: string | null) => void;
@@ -30,13 +28,11 @@ interface TrackingState {
 // Create Zustand store
 const useTrackingStore = create<TrackingState>((set) => ({
   // Initial state
-  shouldStopTracking: false,
   reportList: [],
   trackingStartTime: null,
   astId: null,
 
   // State update functions
-  setShouldStopTracking: (should) => set({ shouldStopTracking: should }),
   setReportList: (list) => set({ reportList: list }),
   setTrackingStartTime: (time) => set({ trackingStartTime: time }),
   setAstId: (id) => set({ astId: id }),
@@ -72,11 +68,9 @@ export const useTracking = () => {
 
   // Use Zustand store
   const {
-    shouldStopTracking,
     reportList,
     trackingStartTime,
     astId,
-    setShouldStopTracking,
     setReportList,
     setTrackingStartTime,
     setAstId,
@@ -121,7 +115,11 @@ export const useTracking = () => {
     }
   }, [asleepUserId]);
 
+  const starting = useRef(false);
   const startTrackingWrapper = async () => {
+    // Permission checks and initialization run before isTracking changes.
+    if (starting.current) return;
+    starting.current = true;
     try {
       if (isSetupInProgress) {
         console.log(
@@ -149,13 +147,15 @@ export const useTracking = () => {
         console.log("🐤 Tracking started");
       }
     } catch (error: any) {
-      setShouldStopTracking(true);
-      stopTracking();
+      // startTracking() leaves nothing to stop when it rejects. Stopping here
+      // could end a recording that is already running.
       console.error("startTrackingWrapper error:", error);
       Alert.alert(
         "Error",
         `Failed to start tracking: ${error?.message || String(error)}`
       );
+    } finally {
+      starting.current = false;
     }
   };
 
@@ -318,7 +318,6 @@ export const useTracking = () => {
     getAverageReport,
     reportList,
     fetchReportList,
-    shouldStopTracking,
     trackingStartTime,
     astId,
     checkPermissionAndStartTracking,

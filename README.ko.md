@@ -38,6 +38,8 @@ Asleep의 AI 기술로 기기 마이크의 오디오를 분석하는 React Nativ
 | 1.0.14 | 3.1.8 | 3.1.5 |
 | 1.0.13 | 3.1.6 | 3.1.4 |
 
+미출시 버전부터는 Android 매니페스트에 `SYSTEM_ALERT_WINDOW`와 `USE_FULL_SCREEN_INTENT` 권한을 추가하지 않습니다. 수면 측정에 쓰지 않는 권한입니다. 알람 화면 등에서 이 권한을 쓰는 앱은 자체 매니페스트에 선언하세요.
+
 1.2.0에는 이미 호환이 깨지는 v2 API가 들어 있었고, 2.0.0은 같은 API를 semver에 맞게 다시 배포한 버전입니다.
 
 ## 설치
@@ -264,7 +266,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
 
 `stopTracking()`은 네이티브 종료 이벤트를 기다립니다. 종료 오류가 발생하거나 60초 동안 확인되지 않으면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 네이티브 상태를 다시 확인하세요.
 
-`recordingDead`도 예외입니다. `isTracking`은 `false`지만 native session은 열려 있으므로 새 측정을 시작하기 전에 `stopTracking()`을 호출해야 합니다.
+`recordingDead`도 예외입니다. `isTracking`은 `false`지만 native session은 열려 있으므로 새 측정을 시작하기 전에 `stopTracking()`을 호출해야 합니다. session이 닫힐 때까지 `error`는 이 값을 유지하고, `startTracking()`은 `INVALID_STATE`로 실패합니다.
 
 새 ODA(On-Device Analysis) 세션을 구성할 때는 `initAsleepConfig()` 대신 `setup()`을 사용합니다. `setup()`은 활성 tracking 중에는 호출할 수 없으므로 ODA 복원 정책은 별도로 설계하세요.
 

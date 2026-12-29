@@ -256,7 +256,7 @@ async function handleTrackingPress() {
 
 종료 콜백이 60초 내에 오지 않거나 종료 오류가 발생하면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 상태를 재확인하세요. 정상 종료는 `stopTracking()`이 성공한 뒤 앱이 관리하는 타이머와 부가 상태를 정리합니다. 먼저 앱 상태를 지우면 native 종료 실패 후 복구할 근거를 잃을 수 있습니다.
 
-버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
+버튼 문구와 동작도 같은 `shouldStop` 조건을 사용하세요. `recordingDead` 오류에서는 `isTracking === false`여도 native session이 열려 있으므로 예외적으로 `stopTracking()`을 호출해야 합니다. session이 닫힐 때까지 `error`는 이 값을 유지하고 `startTracking()`은 `INVALID_STATE`로 실패합니다. 반면 `terminal`은 native session이 이미 종료된 상태입니다.
 
 ## 6. 플랫폼 차이와 복구
 
@@ -299,7 +299,7 @@ iOS에는 다른 `terminal` 오류와 다르게 동작하는 두 경우가 있�
 
 ### 실시간 분석
 
-`requestAnalysis()`의 Promise 반환 형태는 플랫폼마다 다르지만, reactive `analysisResult`는 두 플랫폼 모두 `onAnalysisResult` 이벤트만 갱신합니다. 앱의 공통 UI는 Promise 결과보다 `analysisResult`를 구독하는 편이 안전합니다.
+`requestAnalysis()`의 Promise 반환 형태는 플랫폼마다 다르지만, reactive `analysisResult`는 두 플랫폼 모두 `onAnalysisResult` 이벤트만 갱신합니다. 앱의 공통 UI는 Promise 결과보다 `analysisResult`를 구독하는 편이 안전합니다. 새 측정을 시작하면 `analysisResult`가 비워지고, 이전 session의 늦은 결과는 무시됩니다.
 
 | 플랫폼 | `requestAnalysis()` 반환 | 공통 상태 갱신 |
 |---|---|---|

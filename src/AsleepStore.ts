@@ -68,6 +68,9 @@ export interface InternalAsleepState {
   // onUserJoinFailed/onUserDeleted may always disable it.
   isUserConfigReady: boolean;
   error: AsleepError | null;
+  // The recordingDead error whose native session is still open. It keeps that
+  // error visible and blocks a new start until the session closes.
+  deadRecording: AsleepError | null;
   analysisResult: AsleepAnalysisResult | null;
   isAnalyzing: boolean;
   didClose: boolean;
@@ -137,6 +140,7 @@ export const useAsleepStore = createStore<InternalAsleepState>(() => ({
   userId: null,
   isUserConfigReady: false,
   error: null,
+  deadRecording: null,
   analysisResult: null,
   isAnalyzing: false,
   didClose: false,
@@ -236,8 +240,14 @@ const addLog = (message: string) => {
   useAsleepStore.setState(logPartial(message));
 };
 
+// The recordingDead error is the consumer's only signal that stopTracking() is
+// still required, so other calls and events must not replace or clear it.
+const holdsDeadRecording = (state: InternalAsleepState, partial: Partial<InternalAsleepState> = {}) =>
+  state.deadRecording !== null && partial.deadRecording !== null && state.error === state.deadRecording;
+
 const storeAndThrow = (error: AsleepError, partial: Partial<InternalAsleepState> = {}): never => {
-  useAsleepStore.setState({ ...partial, error });
+  const held = holdsDeadRecording(useAsleepStore.getState(), partial);
+  useAsleepStore.setState({ ...partial, ...(held ? {} : { error }) });
   throw error;
 };
 
@@ -256,8 +266,10 @@ const guardedFailure = (
 };
 
 const clearErrorIfUnchanged = (errorBefore: AsleepError | null) => {
-  const current = useAsleepStore.getState().error;
-  if (current !== null && current === errorBefore) useAsleepStore.setState({ error: null });
+  const state = useAsleepStore.getState();
+  if (state.error !== null && state.error === errorBefore && !holdsDeadRecording(state)) {
+    useAsleepStore.setState({ error: null });
+  }
 };
 
 type NativeCredentials = { apiKey?: string; appId?: string; appSecret?: string };
@@ -455,13 +467,16 @@ let configCall = 0;
 let joining = false;
 const setupEvent = (setupStatus: SetupStatus): Partial<InternalAsleepState> => (joining ? {} : { setupStatus });
 let recordingGeneration = 0;
-let previousSessionId: string | null = null;
+// Sessions that ended before a later start. Their events can still arrive while
+// the new session has no ID yet.
+const endedSessionIds = new Set<string>();
 // Recorder absence is actionable, but does not prove a successful server close.
 const inactiveRecording = {
   trackingStatus: "idle" as const,
   isAnalyzing: false,
   trackingStartTime: null,
   didClose: false,
+  deadRecording: null,
 };
 let pendingClose: { resolve: () => void; reject: (error: AsleepError) => void } | undefined;
 
@@ -473,7 +488,7 @@ export const asleepActions: AsleepActions = {
     if (state.setupStatus === "inProgress") {
       storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Setup is already in progress."));
     }
-    if (pendingStart || stopping || restoring || state.trackingStatus !== "idle") {
+    if (pendingStart || stopping || restoring || state.trackingStatus !== "idle" || state.deadRecording) {
       storeAndThrow(new AsleepError("INVALID_STATE", "Cannot execute setup while tracking is in progress."));
     }
 
@@ -515,7 +530,7 @@ export const asleepActions: AsleepActions = {
     }
     // Android can restore a live recorder's config without a join. On iOS
     // even a same-user join can end the recording (Asleep.swift, 3.3.3).
-    if (pendingStart || stopping || (Platform.OS === "ios" && state.trackingStatus !== "idle")) {
+    if (pendingStart || stopping || state.deadRecording || (Platform.OS === "ios" && state.trackingStatus !== "idle")) {
       return storeAndThrow(new AsleepError("INVALID_STATE", "Cannot reconfigure an active recording."));
     }
     const errorBefore = state.error;
@@ -571,11 +586,15 @@ export const asleepActions: AsleepActions = {
         useAsleepStore.setState({ hasCheckedStatus: true });
         return { hasActiveSession: useAsleepStore.getState().trackingStatus !== "idle" };
       }
+      const current = useAsleepStore.getState();
       useAsleepStore.setState({
         hasCheckedStatus: true,
-        ...(!isAlive && !stopping && useAsleepStore.getState().trackingStatus !== "idle" ? inactiveRecording : {}),
-        ...(connected && !stopping && useAsleepStore.getState().trackingStatus === "idle"
-          ? { trackingStatus: "tracking" as const, didClose: false, sessionId: null }
+        ...(!isAlive && !stopping && (current.trackingStatus !== "idle" || current.deadRecording)
+          ? inactiveRecording
+          : {}),
+        // A dead recording is alive natively only because its session is open.
+        ...(connected && !stopping && current.trackingStatus === "idle" && !current.deadRecording
+          ? { trackingStatus: "tracking" as const, didClose: false, sessionId: null, analysisResult: null }
           : {}),
       });
       clearErrorIfUnchanged(errorBefore);
@@ -647,6 +666,11 @@ export const asleepActions: AsleepActions = {
     if (pendingStart || stopping || restoring || state.trackingStatus !== "idle") {
       storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Tracking is already in progress."));
     }
+    if (state.deadRecording) {
+      storeAndThrow(
+        new AsleepError("INVALID_STATE", "The previous session is still open. Call stopTracking() before starting."),
+      );
+    }
 
     const errorBefore = state.error;
     pendingStart = (async () => {
@@ -669,11 +693,12 @@ export const asleepActions: AsleepActions = {
           );
         }
 
-        previousSessionId = state.sessionId;
+        if (state.sessionId) endedSessionIds.add(state.sessionId);
         useAsleepStore.setState({
           didClose: false,
           sessionId: null,
           trackingStatus: "tracking",
+          analysisResult: null,
           isAnalyzing: false,
           trackingStartTime: new Date(),
         });
@@ -868,8 +893,12 @@ export const asleepActions: AsleepActions = {
   },
 
   requestAnalysis: async () => {
-    const errorBefore = useAsleepStore.getState().error;
-    useAsleepStore.setState({ isAnalyzing: true });
+    const { error: errorBefore, trackingStatus, sessionId, deadRecording } = useAsleepStore.getState();
+    // Without an open session iOS drops the request and sends no event.
+    const hasSession = deadRecording || (trackingStatus !== "idle" && (!pendingStart || sessionId !== null));
+    if (Platform.OS === "android" || hasSession) {
+      useAsleepStore.setState({ isAnalyzing: true });
+    }
     try {
       const result = convertKeysToCamelCase(await AsleepModule.requestAnalysis());
       clearErrorIfUnchanged(errorBefore);
@@ -926,7 +955,9 @@ export const asleepActions: AsleepActions = {
     useAsleepStore.setState({ showDebugLog: print });
   },
 
-  clearError: () => useAsleepStore.setState({ error: null }),
+  clearError: () => {
+    if (!holdsDeadRecording(useAsleepStore.getState())) useAsleepStore.setState({ error: null });
+  },
 
   addEventListener: (eventType, listener) => {
     const subscription = emitter.addListener(eventType, listener);
@@ -994,7 +1025,17 @@ const transitionForEvent = (
       return {
         partial: {
           userId: payload.userId,
-          ...(state.setupStatus === "inProgress" ? {} : { isUserConfigReady: true }),
+          // A join that answers after initAsleepConfig() timed out still
+          // configured the SDK, so it also completes that setup.
+          ...(state.setupStatus === "inProgress"
+            ? {}
+            : {
+                isUserConfigReady: true,
+                setupStatus: "complete" as const,
+                ...(state.error?.code === "INITIALIZATION_FAILED" && state.error.sdkCode === undefined
+                  ? { error: null }
+                  : {}),
+              }),
         },
         log: `[onUserJoined] userId: ${payload.userId}`,
       };
@@ -1034,6 +1075,7 @@ const transitionForEvent = (
           isAnalyzing: false,
           didClose: true,
           trackingStartTime: null,
+          deadRecording: null,
         },
         log: `[onTrackingClosed] sessionId: ${payload.sessionId}`,
       };
@@ -1089,6 +1131,7 @@ const transitionForEvent = (
             // documents onFinish for the same codes.
             didClose: !(isIos && isCloseFailure(payload.sdkCode)),
             trackingStartTime: null,
+            deadRecording: null,
           },
           log: `[onTrackingError] error: ${error.message}`,
         };
@@ -1103,6 +1146,8 @@ const transitionForEvent = (
             isAnalyzing: false,
             didClose: false,
             trackingStartTime: null,
+            // A start that failed on audio never created a session to close.
+            ...(hasSession ? { deadRecording: error } : {}),
           },
           log: `[onTrackingError] error: ${error.message}`,
         };
@@ -1115,11 +1160,29 @@ const transitionForEvent = (
           log: `[onTrackingError] error: ${error.message}`,
         };
       }
-      return { partial: { error }, log: `[onTrackingError] error: ${error.message}` };
+      return {
+        partial: {
+          ...(holdsDeadRecording(state) ? {} : { error }),
+          // iOS reports a failed requestAnalysis() (31xxx, or a network error)
+          // only through didFail. Android rejects the request itself.
+          ...(isIos && category === "unknown" ? { isAnalyzing: false } : {}),
+        },
+        log: `[onTrackingError] error: ${error.message}`,
+      };
     }
     case "onTrackingInterrupted":
       return { partial: { trackingStatus: "paused" }, log: "[onTrackingInterrupted]" };
     case "onTrackingResumed":
+      if (state.deadRecording) {
+        // An audio route change or the end of a call can restart the iOS recorder
+        // after 11007. A failed initialization has been stopped for good.
+        return state.deadRecording.code === "INTERRUPTION_RECOVERY_FAILED"
+          ? {
+              partial: { error: null, deadRecording: null, trackingStatus: "tracking" },
+              log: "[onTrackingResumed] recording recovered",
+            }
+          : { partial: {}, log: "[onTrackingResumed] ignored; the recorder has stopped" };
+      }
       return {
         partial: {
           error: null,
@@ -1150,7 +1213,14 @@ const transitionForEvent = (
       // Android SDK 3.2.x emits snake_case while iOS emits camelCase.
       const analysisResult = convertKeysToCamelCase(payload);
       return {
-        partial: { analysisResult, isAnalyzing: false },
+        partial: {
+          analysisResult,
+          isAnalyzing: false,
+          // A restored recording has no onTrackingCreated event to supply its ID.
+          ...(state.sessionId === null && state.trackingStatus !== "idle" && !pendingStart && analysisResult?.id
+            ? { sessionId: analysisResult.id }
+            : {}),
+        },
         log: `[onAnalysisResult] ${JSON.stringify(analysisResult)}`,
       };
     }
@@ -1159,9 +1229,11 @@ const transitionForEvent = (
 
 const applyEvent = (eventType: EventName, payload: unknown) => {
   const state = useAsleepStore.getState();
-  if (eventType === "onTrackingClosed") {
-    const id = (payload as { sessionId?: string } | null)?.sessionId;
-    if (id && (state.sessionId ? id !== state.sessionId : id === previousSessionId)) return;
+  if (eventType === "onTrackingClosed" || eventType === "onAnalysisResult") {
+    // A late event from an earlier session must not change the current one.
+    const { sessionId, id: analysisId } = (payload ?? {}) as { sessionId?: string; id?: string };
+    const id = eventType === "onTrackingClosed" ? sessionId : analysisId;
+    if (id && (state.sessionId ? id !== state.sessionId : endedSessionIds.has(id))) return;
   }
   const transition = transitionForEvent(eventType, payload, state);
   if (eventType === "onTrackingClosed") {

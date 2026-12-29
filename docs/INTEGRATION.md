@@ -240,7 +240,7 @@ async function handleTrackingPress() {
 
 When Android opens battery settings, the result only means the settings flow was requested. Recheck `checkBatteryOptimization()` after the app returns and let the user retry. `startTracking()` performs its own Android exemption check and throws `BATTERY_NOT_EXEMPTED` if the device is still not exempted.
 
-Use the same `shouldStop` predicate for the primary button label and action. In the `recordingDead` state, `isTracking` is `false` but the native session is still open, so the app must stop that session instead of starting another one.
+Use the same `shouldStop` predicate for the primary button label and action. In the `recordingDead` state, `isTracking` is `false` but the native session is still open, so the app must stop that session instead of starting another one. Until it closes, `error` keeps the `recordingDead` value and `startTracking()` rejects with `INVALID_STATE`.
 
 On Android 13 and later, `requestRequiredPermissions()` also requests notification permission for foreground-service visibility. Its boolean result reflects microphone-side permissions, matching `hasRequiredPermissions()`; notification denial alone does not prevent tracking.
 
@@ -403,7 +403,7 @@ export function useLiveSleepAnalysis() {
 }
 ```
 
-Android snake_case event payloads are normalized to camelCase before they reach `analysisResult`.
+Android snake_case event payloads are normalized to camelCase before they reach `analysisResult`. Starting a new session clears `analysisResult`, and a late result from an earlier session is ignored.
 
 ## 10. Keep optional product features outside the SDK
 

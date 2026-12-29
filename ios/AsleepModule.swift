@@ -60,6 +60,10 @@ public class AsleepModule: Module {
             // next userDidJoin so per-user calls never run as the previous user.
             self.config = nil
             self.reportManager = nil
+            // A join that answers after its timeout must not restore that user either.
+            self.initLock.lock()
+            if self.currentInit?.isSettled == true { self.currentInit = nil }
+            self.initLock.unlock()
             var product: Asleep.ProductInfo?
             if let productInfo = productInfo {
                 guard let identifierType = Asleep.ProductIdentifierType(rawValue: productInfo.identifierType) else {
