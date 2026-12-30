@@ -41,10 +41,14 @@ final class TrackingStartGate<Pending> {
         return request?.pending
     }
 
-    // 3.3.3 may leave the recorder running on token or user lookup failure.
+    // In 3.3.3 the recorder starts before token/user lookup, ODA recheck
+    // and session creation. Even a 204 response (22000) can leave it running.
     // Keep this start reserved until native has left its starting transition.
     func failedCreation(code: Int) -> (id: UUID, pending: Pending)? {
-        guard (12000...12003).contains(code) || code == 21000 else { return nil }
+        switch code {
+        case 10000, 10001, 12000...12003, 21000, 22000: break
+        default: return nil
+        }
         lock.lock()
         defer { lock.unlock() }
         guard let active = request else { return nil }

@@ -30,7 +30,6 @@ const App = () => {
     userId,
     sessionId,
     error,
-    log,
     isTracking,
     isODAEnabled,
     analysisResult,
@@ -41,7 +40,6 @@ const App = () => {
     getReportList,
     getAverageReport,
     requestAnalysis,
-    enableLog,
     isTrackingPaused,
     trackingStartTime,
     isSetupComplete,
@@ -70,24 +68,17 @@ const App = () => {
   // the session must still be stopped before a new one can start.
   const shouldStop = isTracking || (error?.category === "recordingDead" && !didClose);
 
-  // useTracking hook에서 로그 처리
-  useEffect(() => {
-    if (log) {
-      setLogs((prevLogs) => [...prevLogs, log]);
-    }
-  }, [log]);
-
   // error
   useEffect(() => {
     if (error) {
-      addLog(`Error: ${error.message}`);
+      addLog(`Error: ${error.code}`);
     }
   }, [error]);
 
   // Watch for analysis result changes (for iOS)
   useEffect(() => {
     if (analysisResult) {
-      addLog(`Analysis result received: ${JSON.stringify(analysisResult)}`);
+      addLog("Analysis result received");
       // Don't automatically show modal since analysis is called periodically
     }
   }, [analysisResult]);
@@ -113,7 +104,6 @@ const App = () => {
   }, [isTracking, isTrackingPaused, trackingStartTime]);
 
   const addLog = (message: string) => {
-    console.log("message", message);
     setLogs((prevLogs) => [
       ...prevLogs,
       `[${new Date().toLocaleTimeString()}] ${message}`,
@@ -150,7 +140,7 @@ const App = () => {
       await startTracking();
       addLog("Tracking started");
     } catch (error: any) {
-      addLog(`Start error: ${error.message}`);
+      addLog(`Start error: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -159,7 +149,7 @@ const App = () => {
       await stopTracking();
       addLog("Tracking stopped");
     } catch (error: any) {
-      addLog(`Stop error: ${error.message}`);
+      addLog(`Stop error: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -168,7 +158,7 @@ const App = () => {
     // few seconds earlier than the native session start.
     const end = new Date(Date.now() - 5 * 1000);
     const start = new Date((trackingStartTime ? new Date(trackingStartTime).getTime() : Date.now() - 90 * 1000) + 30 * 1000);
-    addLog(`[example] stop range ${start.toISOString()}..${end.toISOString()}`);
+    addLog("[example] requesting stop with range");
     try {
       await stopTrackingWithOptions({ analysisRange: { start, end } });
       addLog("[example] stop range accepted");
@@ -189,16 +179,16 @@ const App = () => {
       });
       addLog("[example] metadata saved");
     } catch (error: any) {
-      addLog(`[example] metadata save failed ${error?.code} ${error?.sdkCode} ${error?.message}`);
+      addLog(`[example] metadata save failed ${error?.code} ${error?.sdkCode}`);
     }
   };
 
   const _fetchMetadata = async () => {
     try {
       const metadata = await fetchUserMetadata();
-      addLog(`[example] metadata fetched: ${JSON.stringify(metadata)}`);
+      addLog(metadata ? "[example] metadata fetched" : "[example] metadata unavailable");
     } catch (error: any) {
-      addLog(`[example] metadata fetch failed ${error?.code} ${error?.sdkCode} ${error?.message}`);
+      addLog(`[example] metadata fetch failed ${error?.code} ${error?.sdkCode}`);
     }
   };
 
@@ -210,10 +200,10 @@ const App = () => {
       addLog("[example] setup complete event");
       initAsleepConfig({ apiKey: process.env.EXPO_PUBLIC_API_KEY || "", userId: userId ?? undefined })
         .then(() => addLog("[example] re-init after setup ok"))
-        .catch((error: any) => addLog(`[example] re-init after setup failed ${error?.code} ${error?.sdkCode} ${error?.message}`));
+        .catch((error: any) => addLog(`[example] re-init after setup failed ${error?.code} ${error?.sdkCode}`));
     });
     const removeFail = addEventListener("onSetupDidFail", (event) => {
-      addLog(`[example] setup failed event ${JSON.stringify(event)}`);
+      addLog(`[example] setup failed event ${event.sdkCode ?? "unknown"}`);
     });
     setTimeout(() => {
       removeComplete();
@@ -223,7 +213,7 @@ const App = () => {
       await setup({ apiKey: process.env.EXPO_PUBLIC_API_KEY || "" });
       addLog("[example] setup resolved");
     } catch (error: any) {
-      addLog(`[example] setup rejected ${error?.code} ${error?.sdkCode} ${error?.message}`);
+      addLog(`[example] setup rejected ${error?.code} ${error?.sdkCode}`);
     }
   };
 
@@ -234,9 +224,9 @@ const App = () => {
     }
     try {
       await reanalyze(lastClosedSessionId);
-      addLog(`[example] reanalyze accepted ${lastClosedSessionId}`);
+      addLog("[example] reanalyze accepted");
     } catch (error: any) {
-      addLog(`[example] reanalyze failed ${error?.code} ${error?.sdkCode} ${error?.message}`);
+      addLog(`[example] reanalyze failed ${error?.code} ${error?.sdkCode}`);
     }
   };
 
@@ -248,15 +238,12 @@ const App = () => {
     try {
       const report = await getReport(sessionId);
       if (report) {
-        addLog(`Report retrieved for session: ${sessionId}`);
-        if (report.stat?.sleepIndex) {
-          addLog(`Sleep index: ${report.stat.sleepIndex}`);
-        }
+        addLog("Report retrieved");
         // Show report in modal
         showModal("Sleep Report", report);
       }
     } catch (error: any) {
-      addLog(`Get report error: ${error.message}`);
+      addLog(`Get report error: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -278,7 +265,7 @@ const App = () => {
       // Show report list in modal
       showModal("Report List", normalizedReportList);
     } catch (error: any) {
-      addLog(`Get report list error: ${error.message}`);
+      addLog(`Get report list error: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -290,13 +277,13 @@ const App = () => {
 
       const averageReport = await getAverageReport(fromDate, toDate);
       if (averageReport) {
-        addLog(`Average report retrieved for period: ${fromDate} to ${toDate}`);
+        addLog("Average report retrieved");
         showModal("Average Report", averageReport);
       } else {
         addLog("No average report data available");
       }
     } catch (error: any) {
-      addLog(`Get average report error: ${error.message}`);
+      addLog(`Get average report error: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -304,7 +291,7 @@ const App = () => {
     try {
       const result = await requestAnalysis();
       if (result) {
-        addLog(`Request analysis response: ${JSON.stringify(result)}`);
+        addLog("Analysis request accepted");
 
         // For Android, show the result immediately
         if (Platform.OS === 'android' && !("status" in result) && result.sleepStages) {
@@ -321,21 +308,21 @@ const App = () => {
         addLog("No analysis result available");
       }
     } catch (error: any) {
-      addLog(`Analysis error: ${error.message}`);
+      addLog(`Analysis error: ${error?.code ?? "unknown"}`);
     }
   };
 
   const _deleteSession = async (sessionId: string) => {
     try {
       await deleteSession(sessionId);
-      addLog(`Session deleted: ${sessionId}`);
+      addLog("Session deleted");
       Alert.alert("Success", "Session deleted successfully");
       setModalVisible(false);
       // Refresh the report list after deletion
       _getReportList();
     } catch (error: any) {
-      addLog(`Delete session error: ${error.message}`);
-      Alert.alert("Error", `Failed to delete session: ${error.message}`);
+      addLog(`Delete session error: ${error?.code ?? "unknown"}`);
+      Alert.alert("Error", `Failed to delete session: ${error?.code ?? "unknown"}`);
     }
   };
 
@@ -368,36 +355,36 @@ const App = () => {
           <Text>State: {report.session?.state || report.state || "N/A"}</Text>
           <Text>
             Time in Bed:{" "}
-            {report.stat?.timeInBed
+            {report.stat?.timeInBed != null
               ? `${Math.round(report.stat.timeInBed / 60)} minutes`
-              : report.timeInBed
+              : report.timeInBed != null
                 ? `${Math.round(report.timeInBed / 60)} minutes`
                 : "N/A"}
           </Text>
           {report.timezone && <Text>Timezone: {report.timezone}</Text>}
-          {report.missingDataRatio !== undefined && (
+          {report.missingDataRatio != null && (
             <Text>Missing Data Ratio: {(report.missingDataRatio * 100).toFixed(1)}%</Text>
           )}
 
           {report.stat && (
             <>
               <Text style={styles.modalSectionTitle}>Sleep Statistics</Text>
-              <Text>Sleep Index: {report.stat.sleepIndex || "N/A"}</Text>
+              <Text>Sleep Index: {report.stat.sleepIndex ?? "N/A"}</Text>
               <Text>
-                Sleep Time: {report.stat.sleepTime || "N/A"}
+                Sleep Time: {report.stat.sleepTime ?? "N/A"}
               </Text>
               <Text>
-                Wake Time: {report.stat.wakeTime || "N/A"}
+                Wake Time: {report.stat.wakeTime ?? "N/A"}
               </Text>
               <Text>
                 Sleep Latency:{" "}
-                {report.stat.sleepLatency
+                {report.stat.sleepLatency != null
                   ? `${Math.round(report.stat.sleepLatency / 60)} minutes`
                   : "N/A"}
               </Text>
               <Text>
                 Sleep Efficiency:{" "}
-                {report.stat.sleepEfficiency
+                {report.stat.sleepEfficiency != null
                   ? `${Math.round(report.stat.sleepEfficiency * 100)}%`
                   : "N/A"}
               </Text>
@@ -466,10 +453,10 @@ const App = () => {
                 Date: {report.createdAt || report.startTime || "N/A"}
               </Text>
               <Text>State: {report.state || "N/A"}</Text>
-              {report.timeInBed && (
+              {report.timeInBed != null && (
                 <Text>Time in Bed: {Math.round(report.timeInBed / 60)} minutes</Text>
               )}
-              {report.stat?.sleepIndex && (
+              {report.stat?.sleepIndex != null && (
                 <Text>Sleep Index: {report.stat.sleepIndex}</Text>
               )}
               <Text style={styles.tapHint}>Tap to view details →</Text>
@@ -490,10 +477,10 @@ const App = () => {
           <Text>Start Time: {session.startTime ?? "N/A"}</Text>
           <Text>End Time: {session.endTime ?? "N/A"}</Text>
           <Text>
-            Sleep Stages: {session.sleepStages?.length || 0} data points
+            Sleep Stages: {session.sleepStages?.length ?? "N/A"} data points
           </Text>
           <Text>
-            Snoring Stages: {session.snoringStages?.length || 0} data points
+            Snoring Stages: {session.snoringStages?.length ?? "N/A"} data points
           </Text>
 
           {session.sleepStages && session.sleepStages.length > 0 && (
@@ -537,34 +524,34 @@ const App = () => {
           {avgReport.averageStats && (
             <>
               <Text style={styles.modalSectionTitle}>Average Sleep Statistics</Text>
-              <Text>Sleep Index: {avgReport.averageStats.sleepIndex || "N/A"}</Text>
+              <Text>Sleep Index: {avgReport.averageStats.sleepIndex ?? "N/A"}</Text>
               <Text>
                 Time in Bed:{" "}
-                {avgReport.averageStats.timeInBed
+                {avgReport.averageStats.timeInBed != null
                   ? `${Math.round(avgReport.averageStats.timeInBed / 60)} minutes`
                   : "N/A"}
               </Text>
               <Text>
                 Time in Sleep:{" "}
-                {avgReport.averageStats.timeInSleep
+                {avgReport.averageStats.timeInSleep != null
                   ? `${Math.round(avgReport.averageStats.timeInSleep / 60)} minutes`
                   : "N/A"}
               </Text>
               <Text>
                 Sleep Efficiency:{" "}
-                {avgReport.averageStats.sleepEfficiency
+                {avgReport.averageStats.sleepEfficiency != null
                   ? `${Math.round(avgReport.averageStats.sleepEfficiency * 100)}%`
                   : "N/A"}
               </Text>
               <Text>
                 Sleep Latency:{" "}
-                {avgReport.averageStats.sleepLatency
+                {avgReport.averageStats.sleepLatency != null
                   ? `${Math.round(avgReport.averageStats.sleepLatency / 60)} minutes`
                   : "N/A"}
               </Text>
               <Text>
                 Wake Ratio:{" "}
-                {avgReport.averageStats.wakeRatio
+                {avgReport.averageStats.wakeRatio != null
                   ? `${Math.round(avgReport.averageStats.wakeRatio * 100)}%`
                   : "N/A"}
               </Text>
@@ -587,8 +574,8 @@ const App = () => {
                         showReportDetail(report);
                       }
                     } catch (error: any) {
-                      addLog(`Failed to load session: ${error.message}`);
-                      Alert.alert("Error", `Failed to load session: ${error.message}`);
+                      addLog(`Failed to load session: ${error?.code ?? "unknown"}`);
+                      Alert.alert("Error", `Failed to load session: ${error?.code ?? "unknown"}`);
                     }
                   }}
                 >
@@ -598,10 +585,10 @@ const App = () => {
                   {session.endTime && (
                     <Text>End: {session.endTime}</Text>
                   )}
-                  {session.timeInBed && (
+                  {session.timeInBed != null && (
                     <Text>Time in Bed: {Math.round(session.timeInBed / 60)} minutes</Text>
                   )}
-                  {session.sleepEfficiency && (
+                  {session.sleepEfficiency != null && (
                     <Text>Sleep Efficiency: {Math.round(session.sleepEfficiency * 100)}%</Text>
                   )}
                   <Text style={styles.tapHint}>Tap to view details →</Text>
@@ -626,8 +613,8 @@ const App = () => {
                         showReportDetail(report);
                       }
                     } catch (error: any) {
-                      addLog(`Failed to load session: ${error.message}`);
-                      Alert.alert("Error", `Failed to load session: ${error.message}`);
+                      addLog(`Failed to load session: ${error?.code ?? "unknown"}`);
+                      Alert.alert("Error", `Failed to load session: ${error?.code ?? "unknown"}`);
                     }
                   }}
                 >
@@ -681,7 +668,7 @@ const App = () => {
               ,
             </Text>
           )}
-          {error && <Text style={styles.errorText}>Error: {error.message}</Text>}
+          {error && <Text style={styles.errorText}>Error: {error.code}</Text>}
         </View>
         <ScrollView style={styles.logContainer}>
           {logs.map((log, index) => (

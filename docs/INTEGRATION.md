@@ -73,8 +73,8 @@ const unsubscribe = Asleep.subscribe((state) => {
 
 const removeAnalysisListener = Asleep.addEventListener(
   "onAnalysisResult",
-  (result) => {
-    console.log(result);
+  () => {
+    console.log("Analysis received");
   },
 );
 
@@ -88,7 +88,7 @@ releaseListeners();
 
 ## 3. Restore, then configure
 
-Run this sequence once from the app-level integration owner:
+Run this sequence from the app-level integration owner. On account or environment changes, reset readiness, serialize initialization and discard stale completions as in the [README](../README.md). A rejected owner switch blocks report reads and session deletion until the correct owner is configured again.
 
 ```tsx
 import { useCallback } from "react";
@@ -193,6 +193,8 @@ Values are sent untrimmed. Invalid values and unknown fields reject with `INVALI
 | 13000 | Network failure, 5xx, 429, or an unreadable response. The SDK already retried network failures, 5xx and 429 after 2, 4 and 8 seconds | Retry later with a bounded policy |
 
 Offline, a 13000 failure can take about 1.5-3 minutes to arrive; keep tracking controls disabled until setup finishes.
+
+On Android, five minutes without setup progress or completion rejects the promise. Download progress restarts this timer. The native operation may continue. A late success can still emit `onSetupDidComplete` if no newer setup, initialization or start has superseded it.
 
 `setup()` resolves after registration and setup complete, and rejects with the failure. `isSetupComplete` stays `false` until then. Do not start tracking after a failed `setup()`: a previous registration remains stored, so the session could be recorded with the previous device. `onSetupDidComplete` and `onSetupDidFail` still arrive for apps that already listen for them.
 
@@ -314,7 +316,6 @@ try {
     code: cause.code,
     category: cause.category,
     sdkCode: cause.sdkCode,
-    caseName: cause.caseName,
   });
 }
 ```
@@ -323,22 +324,24 @@ Tracking-runtime failures carry an objective recovery classification:
 
 | `error.category` | Native state | Required integration behavior |
 |---|---|---|
-| `terminal` | Tracking has ended and a separate close event may not follow | Clear app-owned live-session state and call `initAsleepConfig()` again before a new session |
+| `terminal` | Tracking is ending or has ended | Check `isTracking` and `didClose` before cleanup. Call `initAsleepConfig()` again before a new session |
 | `recordingDead` | The recorder stopped, but the native session remains open | Call `stopTracking()` to close it, then start a new session |
 | `recoveryRequired` | The iOS session remains live | Ask the user to open the app and wait for a successful upload |
 | `transient` | The session survived | Keep tracking and observe later state/events. `sdkCode` 11005 means the microphone reads silence; the SDK clears it when sound returns |
-| `unknown` | Not safely classified | Record the error and do not assume tracking is healthy |
+| `unknown` | Not safely classified | Record the error code and check tracking health |
 
 Only tracking-runtime failures are guaranteed to have `category`; precondition, setup, permission, report, and other action errors may leave it undefined. Use the stable `code` for action-specific behavior.
 
-Do not call `stopTracking()` only because `isTracking` became `false`: terminal failures already closed their session. The demonstrated exception is `recordingDead`, where `isTracking` is false but `stopTracking()` is required because native recording stopped without closing the session.
+When `isTracking` becomes `false`, check the failure category. Call `stopTracking()` for `recordingDead` because the native session remains open. Avoid issuing another stop for a terminal failure.
 
-Two iOS failures differ from other `terminal` errors:
+Handle these `terminal` errors separately:
 
-- **`sdkCode` 24000-24500:** the close request failed. Recording has ended, but `didClose` stays `false` because the server did not confirm the close.
-- **`sdkCode` 11008 while tracking:** storage ran out. `isTracking` stays `true` until the SDK closes the session and `didClose` becomes `true`. The recording up to that point is kept. Ask the user to free storage.
+- **Android and iOS `sdkCode` 24000-24500:** the close request failed. Recording has ended, but `didClose` stays `false` because the server did not confirm the close. Keep the session ID and recovery data.
+- **iOS `sdkCode` 11008 while tracking:** storage ran out. `isTracking` stays `true` until the SDK closes the session and `didClose` becomes `true`. The recording up to that point is kept. Ask the user to free storage.
 
-Forward the `AsleepError` itself to observability so `cause`, `sdkCode`, and `caseName` remain available. The app decides log severity; the SDK only reports the recovery fact.
+After stopping a restored recording, save its session ID under the verified owner before deferred initialization. If the SDK cannot verify the previous owner and environment, it clears the old session snapshot when initializing.
+
+Log only `code`, `category`, and `sdkCode`. Raw errors, messages, `caseName`, and `cause` can contain session data.
 
 ## 8. Stop tracking and read reports
 

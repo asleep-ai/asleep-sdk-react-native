@@ -26,10 +26,12 @@ const required = [
   // installed package; without them the native module is never linked.
   "ios/Asleep.podspec",
   "ios/AsleepModule.swift",
+  "ios/TrackingStartGate.swift",
   "android/build.gradle",
   "android/src/main/AndroidManifest.xml",
   "android/src/main/java/ai/asleep/reactnative/AsleepModule.kt",
   "android/src/main/java/ai/asleep/reactnative/AnalysisRequest.kt",
+  "android/src/main/java/ai/asleep/reactnative/TrackingLifecycle.kt",
   "LICENSE.md",
 ];
 const forbidden = [/^android\/src\/test\//, /^src\/.*__tests__\//, /^example\//, /^node_modules\//, /^\.github\//, /^scripts\//];

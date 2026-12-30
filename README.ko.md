@@ -141,13 +141,14 @@ checkAndRestoreTracking()
 
 이 예제는 2.1.1 이상을 기준으로 합니다. Android에서 기존 측정에 다시 연결하면 현재 계정과 환경에 저장한 SDK 사용자 ID를 전달하세요. 새로 가입하지 않고 저장된 구성을 복원합니다. ID를 모를 때나 iOS에서 측정이 살아 있을 때는 설정을 미루고 종료 버튼을 유지하세요. 2.1.0에서 Android 재연결 직후 초기화하면 기존 세션이 종료될 수 있습니다.
 
+계정과 환경을 함께 구분하는 앱 내부 값인 `accountKey`를 전달하세요. 계정이 바뀌면 새 초기화가 끝날 때까지 시작 버튼이 비활성화됩니다.
+
 ```tsx
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Platform, Text, View } from "react-native";
 import { AsleepError, useAsleep } from "react-native-asleep";
 
-export function SleepTracker({ userId }: { userId?: string }) {
-  const hasBootstrapped = useRef(false);
+export function SleepTracker({ accountKey, userId }: { accountKey: string; userId?: string }) {
   const {
     status,
     isTracking,
@@ -162,7 +163,11 @@ export function SleepTracker({ userId }: { userId?: string }) {
     startTracking,
     stopTracking,
   } = useAsleep();
-  const [isReady, setIsReady] = useState(false);
+  const owner = useMemo(() => ({ accountKey, userId }), [accountKey, userId]);
+  const current = useRef<typeof owner | null>(null);
+  const pending = useRef(Promise.resolve());
+  const [readyFor, setReadyFor] = useState<typeof owner | null>(null);
+  const isReady = readyFor === owner;
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
   const shouldStop =
@@ -171,31 +176,41 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const [deferred, setDeferred] = useState(false);
   const [retry, setRetry] = useState(0);
 
-  useEffect(() => {
-    if (deferred && shouldStop) return;
-    if (hasBootstrapped.current) return;
-    hasBootstrapped.current = true;
+  useLayoutEffect(() => {
+    current.current = owner;
+    setBootstrapMessage(null);
+    return () => { current.current = null; };
+  }, [owner]);
 
+  const waitForClose = deferred && shouldStop;
+  useEffect(() => {
+    if (waitForClose || isReady) return;
+    let cancelled = false;
     async function bootstrap() {
+      if (cancelled || current.current !== owner) return;
       const { hasActiveSession } = await checkAndRestoreTracking();
-      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
-        hasBootstrapped.current = false;
+      if (cancelled || current.current !== owner) return;
+      if (hasActiveSession && (Platform.OS === "ios" || !owner.userId)) {
         setDeferred(true);
         return;
       }
-      await initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
+      await initAsleepConfig({ apiKey: "YOUR_API_KEY", userId: owner.userId });
+      if (cancelled || current.current !== owner) return;
       await checkBatteryOptimization();
-      setIsReady(true);
+      if (!cancelled && current.current === owner) setReadyFor(owner);
     }
 
-    void bootstrap().catch((cause: unknown) => {
-      setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
+    pending.current = pending.current.then(bootstrap).catch((cause: unknown) => {
+      if (!cancelled && current.current === owner) {
+        setBootstrapMessage(cause instanceof AsleepError ? cause.code : "Setup failed");
+      }
     });
+    return () => { cancelled = true; };
   }, [
-    deferred,
-    shouldStop,
+    waitForClose,
+    isReady,
     retry,
-    userId,
+    owner,
     checkAndRestoreTracking,
     initAsleepConfig,
     checkBatteryOptimization,
@@ -215,6 +230,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
         if (!granted) return;
       }
 
+      if (current.current !== owner || !isReady) return;
       await startTracking({
         android: {
           notification: {
@@ -245,7 +261,6 @@ export function SleepTracker({ userId }: { userId?: string }) {
           title="초기화 다시 시도"
           onPress={() => {
             setBootstrapMessage(null);
-            hasBootstrapped.current = false;
             setRetry((value) => value + 1);
           }}
         />
@@ -266,6 +281,10 @@ export function SleepTracker({ userId }: { userId?: string }) {
 `startTracking()`은 Android의 `onStart` 또는 iOS의 `didCreate`까지 기다립니다. 마이크 권한 거부, 시작 실패, 60초 내 미응답을 처리하세요. 시작 중 종료를 요청하면 먼저 생성 결과를 기다립니다.
 
 `stopTracking()`은 네이티브 종료 이벤트를 기다립니다. 종료 오류가 발생하거나 60초 동안 확인되지 않으면 실패합니다. 시작 대기 중이라면 최대 60초가 추가되며, 최종 상태 확인에는 최대 2초가 더 걸립니다. `TRACKING_INACTIVE`는 녹음기가 사라졌다는 뜻으로 종료 성공을 보장하지 않습니다. 복구 정보를 유지하고 네이티브 상태를 다시 확인하세요.
+
+Android와 iOS에서 종료 오류(24xxx)가 발생하면 녹음은 끝나도 `didClose`는 `false`로 남습니다. 서버 종료가 확인될 때까지 세션 ID와 복구 정보를 유지하세요. 다른 계정으로 복원하다 실패하면 올바른 계정으로 설정을 복구하기 전까지 리포트 조회와 삭제가 차단됩니다.
+
+복원한 측정을 종료하면 지연된 초기화를 실행하기 전에 세션 ID를 확인된 소유자 계정에 저장하세요. SDK가 이전 소유자와 환경을 확인할 수 없으면 초기화할 때 이전 세션 정보를 지웁니다.
 
 `recordingDead`도 예외입니다. `isTracking`은 `false`지만 native session은 열려 있으므로 새 측정을 시작하기 전에 `stopTracking()`을 호출해야 합니다. session이 닫힐 때까지 `error`는 이 값을 유지하고, `startTracking()`은 `INVALID_STATE`로 실패합니다.
 
@@ -393,7 +412,7 @@ const saved = await asleep.fetchUserMetadata(); // AsleepUserMetadata | null
 
 | `error.category` | 기본 처리 |
 |---|---|
-| `terminal` | 측정이 종료됨. `initAsleepConfig()`를 다시 호출한 뒤 새 측정을 시작 |
+| `terminal` | `isTracking`과 `didClose`를 확인한 뒤 세션 상태를 정리하고 새 측정 전 `initAsleepConfig()`를 다시 호출 |
 | `recordingDead` | 녹음기는 종료됐지만 session은 열려 있음. `stopTracking()` 후 새 측정 |
 | `recoveryRequired` | session은 살아 있음. 앱이 foreground로 돌아오면 iOS SDK가 자동으로 재개 |
 | `transient` | session을 유지하며 이후 상태와 업로드를 관찰 |

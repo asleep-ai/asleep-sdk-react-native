@@ -138,9 +138,7 @@ public class AsleepModule: Module {
             }
         }
 
-        // Gates SDK log forwarding natively so disabled logs never cross the
-        // bridge — every forwarded line lands in addLog, and `log` is returned
-        // from useAsleep(), so unconditional forwarding re-renders consumers.
+        // Gate debug events before they cross the bridge.
         Function("enableLog") { (enabled: Bool) in
             self.isLogEnabled = enabled
         }
@@ -180,7 +178,7 @@ public class AsleepModule: Module {
                     case "allowBluetoothA2DP":
                         additionalOptions.insert(.allowBluetoothA2DP)
                     default:
-                        sendEvent("onDebugLog", ["message": "Unknown audio session option: \(name)"])
+                        self.debugLog("Unknown audio session option")
                     }
                 }
             }
@@ -222,19 +220,16 @@ public class AsleepModule: Module {
         }
 
         AsyncFunction("getReport") { (sessionId: String) -> [String: Any] in
-            sendEvent("onDebugLog", ["message": "getReport"])
+            self.debugLog("getReport")
 
             guard let reportManager = self.reportManager else {
-                sendEvent("onDebugLog", ["message": "Reports not initialized"])
+                self.debugLog("Reports not initialized")
                 throw NSError(domain: "AsleepModule", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reports not initialized"])
             }
             do {
                 let report = try await reportManager.report(sessionId: sessionId)
-                sendEvent("onDebugLog", ["message": "report: \(report)"])
-
                 return try report.asDictionary()
             } catch {
-                sendEvent("onDebugLog", ["message": "Error getting report: \(error)"])
                 throw reportRejection("REPORT_ERROR", error)
             }
         }
@@ -249,7 +244,6 @@ public class AsleepModule: Module {
             } catch {
                 throw reportRejection("GET_REPORT_LIST_FAILED", error)
             }
-            sendEvent("onDebugLog", ["message": "reportList: \(reportList)"])
             let dictionary: [[String: Any]] = reportList.map { $0.toDictionary() }
             return dictionary
         }
@@ -258,29 +252,25 @@ public class AsleepModule: Module {
             guard let reportManager = self.reportManager else {
                 throw NSError(domain: "AsleepModule", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reports not initialized"])
             }
-            sendEvent("onDebugLog", ["message": "deleteSession: \(sessionId)"])
             do {
                 try await reportManager.deleteReport(sessionId: sessionId)
             } catch {
                 throw reportRejection("DELETE_ERROR", error)
             }
-            sendEvent("onDebugLog", ["message": "deleteSession completed"])
+            self.debugLog("deleteSession completed")
         }
 
         AsyncFunction("getAverageReport") { (fromDate: String, toDate: String) -> [String: Any] in
-            sendEvent("onDebugLog", ["message": "getAverageReport"])
+            self.debugLog("getAverageReport")
 
             guard let reportManager = self.reportManager else {
-                sendEvent("onDebugLog", ["message": "Reports not initialized"])
+                self.debugLog("Reports not initialized")
                 throw NSError(domain: "AsleepModule", code: 2, userInfo: [NSLocalizedDescriptionKey: "Reports not initialized"])
             }
             do {
                 let averageReport = try await reportManager.getAverageReport(fromDate: fromDate, toDate: toDate)
-                sendEvent("onDebugLog", ["message": "averageReport: \(averageReport)"])
-
                 return try averageReport.asDictionary()
             } catch {
-                sendEvent("onDebugLog", ["message": "Error getting average report: \(error)"])
                 throw reportRejection("AVERAGE_REPORT_ERROR", error)
             }
         }
@@ -371,9 +361,9 @@ public class AsleepModule: Module {
             audioSession.requestRecordPermission { granted in
                 permissionGranted = granted
                 if granted {
-                    self.sendEvent("onDebugLog", ["message": "Microphone permission granted"])
+                    self.debugLog("Microphone permission granted")
                 } else {
-                    self.sendEvent("onDebugLog", ["message": "Microphone permission denied"])
+                    self.debugLog("Microphone permission denied")
                 }
                 semaphore.signal()
             }
@@ -622,7 +612,7 @@ final class InitCallDelegate: AsleepConfigDelegate {
 
     func userDidJoin(userId: String, config: Asleep.Config) {
         guard let module = module, module.isCurrentInit(self) else {
-            module?.sendEvent("onDebugLog", ["message": "Ignored a user join for a superseded initAsleepConfig call"])
+            module?.debugLog("Ignored a user join for a superseded initAsleepConfig call")
             return
         }
         module.applyUserJoin(userId: userId, config: config)
@@ -631,7 +621,7 @@ final class InitCallDelegate: AsleepConfigDelegate {
 
     func didFailUserJoin(error: Asleep.AsleepError) {
         guard let module = module, module.isCurrentInit(self) else {
-            module?.sendEvent("onDebugLog", ["message": "Ignored a user join failure for a superseded initAsleepConfig call"])
+            module?.debugLog("Ignored a user join failure for a superseded initAsleepConfig call")
             return
         }
         module.applyUserJoinFailure(error: error)
@@ -690,17 +680,20 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
         return trackingManager
     }
 
-    private func sendEvent(_ name: String, _ body: [String: Any?]) {
+    private var target: AsleepModule? {
         lock.lock()
-        let target = module
-        lock.unlock()
+        defer { lock.unlock() }
+        return module
+    }
+
+    private func sendEvent(_ name: String, _ body: [String: Any?]) {
         target?.sendEvent(name, body)
     }
 
     func didFail(error: Asleep.AsleepError) {
         let code = error.errorCode.code
         let fallbackMessage = "Tracking failed (SDK code \(code))"
-        sendEvent("onDebugLog", ["message": fallbackMessage])
+        target?.debugLog(fallbackMessage)
 
         var errorInfo: [String: Any] = ["error": error.localizedDescription]
 
@@ -749,7 +742,7 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
             return
         }
         switch code {
-        case 10000...10002, 11001...11003, 11008, 11010, 11403, 11404, 11500, 22000...22999:
+        case 10002, 11001...11003, 11008, 11010, 11403, 11404, 11500, 22001...22999:
             trackingStart.finish()?.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
         default:
             break
@@ -770,28 +763,15 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
     func didCreate() {
         switch trackingStart.created() {
         case .started(let call):
-            attemptGetSessionId(retriesLeft: 5, retryInterval: 1.0)
+            // 3.3.3 sets the open session before didCreate on the main actor.
+            // A deferred lookup can read a subsequent recording's manager.
+            let id = currentManager?.getTrackingStatus().sessionId
+            sendEvent("onTrackingCreated", id.map { ["sessionId": $0] } ?? [:])
             call.resolve(nil)
         case .cancel:
             currentManager?.stopTracking()
         case .ignore:
             break
-        }
-    }
-
-    private func attemptGetSessionId(retriesLeft: Int, retryInterval: TimeInterval) {
-        guard Asleep.isSleepTrackingAlive() else { return }
-        if let sessionId = currentManager?.getTrackingStatus().sessionId {
-            sendEvent("onTrackingCreated", ["sessionId": sessionId])
-            return
-        }
-
-        if retriesLeft > 0 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + retryInterval) { [weak self] in
-                self?.attemptGetSessionId(retriesLeft: retriesLeft - 1, retryInterval: retryInterval)
-            }
-        } else {
-            sendEvent("onTrackingCreated", [:])
         }
     }
 
@@ -817,46 +797,42 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
     }
 
     func analysing(session: Asleep.Model.Session) {
-        sendEvent("onDebugLog", ["message": "Analysing session: \(session)"])
-
-        // Convert session to dictionary and send as analysis result
         do {
             let sessionData = try session.asDictionary()
             sendEvent("onAnalysisResult", sessionData)
         } catch {
-            sendEvent("onDebugLog", ["message": "Failed to convert session to dictionary: \(error)"])
+            target?.debugLog("Failed to convert analysis result")
         }
     }
 }
 
 // AsleepDebugLoggerDelegate is deprecated in 3.2.0 and removed in 3.3.0.
 extension AsleepModule: AsleepLogger {
-    private func sendLoggerEvent(level: String, tag: LogTag, msg: String, error: Error?) {
-        var message = "[\(level)][\(tag.value)] \(msg)"
-        if let error = error {
-            message += " | \(error.localizedDescription)"
-        }
+    fileprivate func debugLog(_ message: String) {
+        guard isLogEnabled else { return }
         sendEvent("onDebugLog", ["message": message])
     }
 
+    // Native text can contain reports, session IDs and request details.
+    private func sendLoggerEvent(level: String, tag: LogTag, error: Error?) {
+        let code = (error as? Asleep.AsleepError).map { " SDK code \($0.errorCode.code)" } ?? ""
+        debugLog("[\(level)][\(tag.value)]\(code)")
+    }
+
     public func d(tag: LogTag, msg: String, error: Error?) {
-        guard isLogEnabled else { return }
-        sendLoggerEvent(level: "D", tag: tag, msg: msg, error: error)
+        sendLoggerEvent(level: "D", tag: tag, error: error)
     }
 
     public func e(tag: LogTag, msg: String, error: Error?) {
-        guard isLogEnabled else { return }
-        sendLoggerEvent(level: "E", tag: tag, msg: msg, error: error)
+        sendLoggerEvent(level: "E", tag: tag, error: error)
     }
 
     public func i(tag: LogTag, msg: String, error: Error?) {
-        guard isLogEnabled else { return }
-        sendLoggerEvent(level: "I", tag: tag, msg: msg, error: error)
+        sendLoggerEvent(level: "I", tag: tag, error: error)
     }
 
     public func w(tag: LogTag, msg: String, error: Error?) {
-        guard isLogEnabled else { return }
-        sendLoggerEvent(level: "W", tag: tag, msg: msg, error: error)
+        sendLoggerEvent(level: "W", tag: tag, error: error)
     }
 }
 

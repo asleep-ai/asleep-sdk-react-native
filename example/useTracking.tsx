@@ -53,8 +53,6 @@ export const useTracking = () => {
     isTracking,
     error,
     didClose,
-    log,
-    enableLog,
     isODAEnabled,
     isAnalyzing,
     requestAnalysis,
@@ -84,7 +82,6 @@ export const useTracking = () => {
     if (isSetupComplete || isSetupInProgress || attemptedSetup.current) return;
     if (deferred && shouldStop) return;
     attemptedSetup.current = true;
-    enableLog(true);
     void initSDK();
   }, [deferred, shouldStop, isSetupComplete, isSetupInProgress]);
 
@@ -107,10 +104,9 @@ export const useTracking = () => {
   // Set astId
   useEffect(() => {
     if (asleepUserId) {
-      console.log("asleepUserId (astId):", asleepUserId);
       setAstId(asleepUserId);
-      FileSystem.writeAsStringAsync(USER_ID_FILE, asleepUserId).catch((error) =>
-        console.error("Failed to save the user ID:", error)
+      FileSystem.writeAsStringAsync(USER_ID_FILE, asleepUserId).catch(() =>
+        console.error("Failed to save the user ID")
       );
     }
   }, [asleepUserId]);
@@ -149,10 +145,10 @@ export const useTracking = () => {
     } catch (error: any) {
       // startTracking() leaves nothing to stop when it rejects. Stopping here
       // could end a recording that is already running.
-      console.error("startTrackingWrapper error:", error);
+      console.error("startTrackingWrapper error:", error?.code ?? "unknown");
       Alert.alert(
         "Error",
-        `Failed to start tracking: ${error?.message || String(error)}`
+        `Failed to start tracking: ${error?.code ?? "unknown"}`
       );
     } finally {
       starting.current = false;
@@ -194,7 +190,6 @@ export const useTracking = () => {
   const initSDK = async (preferredAstId?: string): Promise<boolean> => {
     try {
       const _astId = preferredAstId || astId || (await loadUserId());
-      console.log("initSDK astId:", _astId);
 
       if (isSetupInProgress) {
         console.log("🐤 Setup is already in progress.");
@@ -250,10 +245,10 @@ export const useTracking = () => {
       console.log("🐤 SDK initialized successfully");
       return true;
     } catch (error: any) {
-      console.error("initSDK error:", error);
+      console.error("initSDK error:", error?.code ?? "unknown");
       Alert.alert(
         "Error",
-        `Failed to initialize SDK: ${error?.message || String(error)}`,
+        `Failed to initialize SDK: ${error?.code ?? "unknown"}`,
         [{ text: "Cancel" }, { text: "Retry", onPress: () => void initSDK(preferredAstId) }]
       );
       return false;
@@ -264,14 +259,14 @@ export const useTracking = () => {
     async (fromDate: string, toDate: string) => {
       try {
         return await getReportList(fromDate, toDate);
-      } catch (error) {
-        console.error("getReportListWrapper error:", error);
+      } catch {
+        console.error("getReportListWrapper failed");
         // Wait 2 seconds and retry even on error
         await new Promise((resolve) => setTimeout(resolve, 2000));
         try {
           return await getReportList(fromDate, toDate);
-        } catch (error) {
-          console.error("getReportListWrapper retry error:", error);
+        } catch {
+          console.error("getReportListWrapper retry failed");
         }
       }
     },
@@ -326,12 +321,10 @@ export const useTracking = () => {
     sessionId,
     error,
     didClose,
-    log,
     userId: astId,
     isODAEnabled,
     isAnalyzing,
     requestAnalysis,
-    enableLog,
     isTrackingPaused,
     isSetupInProgress,
   };
