@@ -784,7 +784,7 @@ export const asleepActions: AsleepActions = {
           );
         }
 
-        recordingGeneration++;
+        const generation = ++recordingGeneration;
         if (state.sessionId) endedSessionIds.add(state.sessionId);
         useAsleepStore.setState({
           didClose: false,
@@ -794,7 +794,19 @@ export const asleepActions: AsleepActions = {
           isAnalyzing: false,
           trackingStartTime: new Date(),
         });
-        await AsleepModule.startTracking(config);
+        const id = await AsleepModule.startTracking(config);
+        // Older bridges deliver the ID only through onTrackingCreated.
+        const current = useAsleepStore.getState();
+        if (
+          Platform.OS === "ios" &&
+          typeof id === "string" &&
+          id &&
+          generation === recordingGeneration &&
+          current.trackingStatus !== "idle" &&
+          !current.sessionId
+        ) {
+          useAsleepStore.setState({ sessionId: id });
+        }
         clearErrorIfUnchanged(errorBefore);
         addLog("[startTracking] Success");
       } catch (error) {

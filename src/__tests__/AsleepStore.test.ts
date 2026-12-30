@@ -1649,6 +1649,21 @@ describe("analysis of the current session only", () => {
     expect(useAsleepStore.getState()).toMatchObject({ analysisResult: null, sessionId: null });
   });
 
+  it("publishes the second iOS session ID before start resolves even when the creation event is delayed", async () => {
+    resetState({
+      hasCheckedStatus: true,
+      hasCheckedBatteryOptimization: true,
+      sessionId: "first",
+      didClose: true,
+      analysisResult: { id: "first" },
+    });
+    mockModule.startTracking.mockResolvedValueOnce("second");
+    await expect(asleepActions.startTracking()).resolves.toBeUndefined();
+    expect(useAsleepStore.getState()).toMatchObject({ sessionId: "second", analysisResult: null });
+    mockEmitter.__emit("onTrackingCreated", { sessionId: "second" });
+    expect(useAsleepStore.getState().sessionId).toBe("second");
+  });
+
   it("does not wait for a result requested before iOS created the session", async () => {
     resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
     let created!: () => void;

@@ -767,7 +767,8 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
             // A deferred lookup can read a subsequent recording's manager.
             let id = currentManager?.getTrackingStatus().sessionId
             sendEvent("onTrackingCreated", id.map { ["sessionId": $0] } ?? [:])
-            call.resolve(nil)
+            // The JS promise can settle before the creation event is delivered.
+            call.resolve(id)
         case .cancel:
             currentManager?.stopTracking()
         case .ignore:
