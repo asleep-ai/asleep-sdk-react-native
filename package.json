@@ -41,6 +41,7 @@
     "!src/**/__tests__",
     "ios",
     "android",
+    "!android/src/test",
     "expo-module.config.json",
     "*.podspec",
     "LICENSE.md",

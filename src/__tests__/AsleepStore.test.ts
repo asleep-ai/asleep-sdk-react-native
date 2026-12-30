@@ -1666,6 +1666,25 @@ describe("analysis of the current session only", () => {
     expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", sessionId: "restored" });
   });
 
+  it("requests live analysis after Android reconnects before user configuration is restored", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+    mockModule.connectSleepTracking.mockResolvedValueOnce(true);
+    await asleepActions.checkAndRestoreTracking();
+    expect(useAsleepStore.getState().isUserConfigReady).toBe(false);
+
+    mockEmitter.__emit("onTrackingUploaded", { sequence: 11 });
+    expect(mockModule.requestAnalysis).toHaveBeenCalledTimes(1);
+    mockEmitter.__emit("onAnalysisResult", { id: "restored", sleep_stages: [0] });
+    expect(useAsleepStore.getState()).toMatchObject({
+      trackingStatus: "tracking",
+      isAnalyzing: false,
+      analysisResult: { id: "restored", sleepStages: [0] },
+      isUserConfigReady: false,
+      error: null,
+    });
+  });
+
   it("keeps the restored session ID when its analysis arrives before the reconnect resolves", async () => {
     setMockPlatform({ OS: "android", Version: 34 });
     mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
@@ -1685,7 +1704,17 @@ describe("analysis of the current session only", () => {
     resetState({ trackingStatus: "tracking", isAnalyzing: true, showDebugLog });
     const listener = jest.fn();
     const unsubscribe = useAsleepStore.subscribe(listener);
-    mockEmitter.__emit("onTrackingFailed", { code: "UNKNOWN_ERROR", sdkCode: 31500 });
+    mockEmitter.__emit("onTrackingFailed", {
+      code: "UNKNOWN_ERROR",
+      sdkCode: 31500,
+      error: "The operation could not be completed (AsleepError error 69).",
+      message: "Tracking failed (SDK code 31500)",
+    });
+    expect(useAsleepStore.getState().error).toMatchObject({
+      code: "UNKNOWN_ERROR",
+      sdkCode: 31500,
+      message: "Tracking failed (SDK code 31500)",
+    });
     expect(listener).toHaveBeenCalledTimes(1);
     expect(useAsleepStore.getState()).toMatchObject({ isAnalyzing: false, trackingStatus: "tracking" });
     unsubscribe();

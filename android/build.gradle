@@ -73,6 +73,8 @@ repositories {
 }
 
 dependencies {
+  testImplementation 'junit:junit:4.13.2'
+
   implementation('ai.asleep:asleepsdk:3.3.3') {
     exclude group: 'com.android.support'
   }

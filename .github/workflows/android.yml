@@ -4,9 +4,8 @@ name: Android
 # android/build.gradle, by assembling the example app's debug APK. The main CI
 # job is JS-only, so a native regression (a renamed upstream symbol, a changed
 # listener signature, a manifest-merge or duplicate-class conflict from an SDK
-# bump) would otherwise reach main unbuilt. This is compilation and packaging
-# only: it installs nothing on a device and proves nothing about runtime
-# behaviour.
+# bump) would otherwise reach main unbuilt. This runs unit tests and packages the app without installing it
+# on a device.
 #
 # The trigger covers everything that feeds the Gradle graph, not just Kotlin:
 # settings.gradle and build.gradle resolve react-native, expo and the Expo
@@ -102,6 +101,6 @@ jobs:
       # gradle.properties enables the New Architecture, so the app's
       # autolinking C++ is built with CMake as well. One ABI is enough to prove
       # compilation; the debug variant skips JS bundling.
-      - name: Assemble example app
-        run: ./gradlew :app:assembleDebug -PreactNativeArchitectures=arm64-v8a
+      - name: Test the SDK and assemble the example app
+        run: ./gradlew :react-native-asleep:testDebugUnitTest :app:assembleDebug -PreactNativeArchitectures=arm64-v8a
         working-directory: example/android
