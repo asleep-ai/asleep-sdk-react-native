@@ -41,14 +41,12 @@ iOS는 같은 프로세스에서 JS가 다시 로드될 때 측정이 유지될 
 앱 최상단의 한 곳에서 이 순서를 실행하고, 여러 화면이 각각 초기화를 시작하지 않도록 하세요.
 
 ```tsx
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import { Platform } from "react-native";
 import { useAsleep } from "react-native-asleep";
 
 export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
   const asleep = useAsleep();
-  const [isReady, setIsReady] = useState(false);
-  const [isBatteryExempted, setIsBatteryExempted] = useState(false);
 
   const initialize = useCallback(async () => {
     const { hasActiveSession } = await asleep.checkAndRestoreTracking();
@@ -58,13 +56,13 @@ export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
       userId: stableUserId,
     };
 
-    if (hasActiveSession && (Platform.OS === "ios" || !stableUserId)) return;
-    await asleep.initAsleepConfig(config);
+    if (!hasActiveSession || (Platform.OS === "android" && stableUserId)) {
+      await asleep.initAsleepConfig(config);
+    }
 
     const battery = await asleep.checkBatteryOptimization();
 
-    setIsBatteryExempted(battery.exempted);
-    setIsReady(true);
+    return { hasActiveSession, battery };
   }, [
     apiKey,
     stableUserId,
@@ -73,13 +71,13 @@ export function useAsleepBootstrap(apiKey: string, stableUserId?: string) {
     asleep.checkBatteryOptimization,
   ]);
 
-  return { ...asleep, initialize, isReady, isBatteryExempted };
+  return { ...asleep, initialize };
 }
 ```
 
 초기 가입이나 Android 설정 복원 시 `initAsleepConfig()`의 Promise를 기다리세요. 복원 시에는 가입 이벤트가 발생하지 않습니다. 발급된 사용자 ID를 계정별로 저장하고 재사용하세요.
 
-앱의 integration owner에서 `initialize()`를 한 번 호출하고 실패하면 tracking UI를 비활성화한 채 앱이 소유한 재시도 동작을 제공하세요.
+계정과 환경이 바뀌면 이전 준비 상태를 버리고 초기화를 순서대로 실행하세요. 이전 계정의 비동기 결과는 무시하세요. [README 예제](../README.ko.md)처럼 초기화를 미루거나 실패한 경우에도 측정 종료는 가능해야 합니다. 다른 계정으로 복원하다 실패하면 올바른 계정으로 설정을 복구하기 전까지 리포트 조회와 삭제가 차단됩니다.
 
 API key는 소스에 커밋하지 말고 앱의 배포 환경에 맞는 secret/config 관리 방식을 사용하세요.
 
@@ -117,6 +115,8 @@ await asleep.setup({
 | 13000 | 네트워크 실패, 5xx, 429, 응답 해석 실패. SDK가 네트워크 실패, 5xx, 429를 2, 4, 8초 뒤에 이미 재시도함 | 횟수를 제한한 정책으로 나중에 재시도 |
 
 오프라인에서는 13000 실패가 도착하기까지 약 1.5-3분이 걸릴 수 있으므로, setup이 끝날 때까지 tracking 조작을 비활성화하세요.
+
+Android에서는 5분간 설정 진행이나 완료 응답이 없으면 Promise가 거절됩니다. 다운로드 진행 이벤트마다 대기 시간이 갱신됩니다. 네이티브 작업은 계속될 수 있어 새 설정, 초기화, 측정 시작이 없으면 뒤늦게 성공했을 때 `onSetupDidComplete`가 전달될 수 있습니다.
 
 `setup()`은 등록과 setup이 끝난 뒤 resolve되고, 실패하면 reject됩니다. 그 전까지 `isSetupComplete`는 `false`입니다. `setup()`이 실패하면 측정을 시작하지 마세요. 이전 등록 정보가 남아 있어 이전 기기로 session이 기록될 수 있습니다. 이미 `onSetupDidComplete`와 `onSetupDidFail`을 받고 있는 앱에는 두 이벤트가 계속 전달됩니다.
 
@@ -189,8 +189,8 @@ const unsubscribe = Asleep.subscribe((state) => {
 
 const removeAnalysisListener = Asleep.addEventListener(
   "onAnalysisResult",
-  (result) => {
-    console.log(result);
+  () => {
+    console.log("Analysis received");
   },
 );
 
@@ -204,7 +204,7 @@ teardown();
 
 ## 5. 측정 시작과 종료
 
-새 측정은 bootstrap이 완료되고 활성 session이 없을 때만 시작합니다.
+앱이 현재 계정의 초기화를 완료하면 `isReady`를 설정하세요. 활성 session이 없을 때만 새 측정을 시작합니다.
 
 ```ts
 async function startSleepTracking() {
@@ -284,16 +284,18 @@ foreground로 돌아온 것만으로 복구 완료로 판단하지 마세요. �
 |---|---|---|
 | `recoveryRequired` | session은 살아 있고 foreground 복구 필요 | 사용자에게 앱을 열도록 안내하고, 이후 upload로 복구 확인 |
 | `recordingDead` | recorder는 종료됐지만 session은 열려 있음 | `stopTracking()` 성공 후 새 측정 |
-| `terminal` | 측정이 종료됐으며 close 이벤트가 오지 않을 수 있음 | 앱의 기존 session 상태를 정리하고 `initAsleepConfig()`를 다시 호출한 뒤 새 측정 |
+| `terminal` | 종료 처리 중이거나 측정이 종료됨 | `isTracking`과 `didClose`를 확인해 복구 정보를 유지하고 `initAsleepConfig()`를 다시 호출한 뒤 새 측정 |
 | `transient` | session이 유지됨 | 측정을 유지하고 이후 upload와 상태 관찰. `sdkCode` 11005는 마이크 입력이 무음이라는 뜻이며, 소리가 돌아오면 SDK가 오류를 지움 |
-| `unknown` | 분류되지 않음 | 정상으로 가정하지 말고 오류 전체를 기록 |
+| `unknown` | 분류되지 않음 | 오류 코드를 기록하고 측정 상태를 확인 |
 
-iOS에는 다른 `terminal` 오류와 다르게 동작하는 두 경우가 있습니다.
+다음 `terminal` 오류는 종료 확인을 별도로 처리하세요.
 
-- **`sdkCode` 24000-24500:** 종료 요청이 실패했습니다. 녹음은 끝났지만 서버가 종료를 확인하지 않았으므로 `didClose`는 `false`로 남습니다.
-- **측정 중 `sdkCode` 11008:** 저장 공간이 부족합니다. SDK가 session을 닫아 `didClose`가 `true`가 될 때까지 `isTracking`은 `true`입니다. 그때까지의 녹음은 보존됩니다. 사용자에게 저장 공간 확보를 안내하세요.
+- **Android 및 iOS에서 `sdkCode` 24000-24500:** 종료 요청이 실패했습니다. 녹음은 끝났지만 서버가 종료를 확인하지 않았으므로 `didClose`는 `false`로 남습니다. 세션 ID와 복구 정보를 유지하세요.
+- **iOS 측정 중 `sdkCode` 11008:** 저장 공간이 부족합니다. SDK가 session을 닫아 `didClose`가 `true`가 될 때까지 `isTracking`은 `true`입니다. 그때까지의 녹음은 보존됩니다. 사용자에게 저장 공간 확보를 안내하세요.
 
-문자열 message나 iOS enum 순번이 아니라 `error.code`와 `error.category`로 분기하세요. native SDK의 문서화된 숫자 코드가 필요하면 `error.sdkCode`를 사용합니다. 원본 오류는 `error.cause`에 보존됩니다.
+복원한 측정을 종료하면 지연된 초기화를 실행하기 전에 세션 ID를 확인된 소유자 계정에 저장하세요. SDK가 이전 소유자와 환경을 확인할 수 없으면 초기화할 때 이전 세션 정보를 지웁니다.
+
+문자열 message나 iOS enum 순번이 아니라 `error.code`와 `error.category`로 분기하세요. native SDK의 문서화된 숫자 코드가 필요하면 `error.sdkCode`를 사용합니다. 외부 로그에는 `code`, `category`, `sdkCode`만 기록하세요. 원본 오류, 메시지, `caseName`, `cause`에는 세션 정보가 포함될 수 있습니다.
 
 ## 7. 분석 결과와 리포트
 

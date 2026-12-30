@@ -27,7 +27,10 @@ enum TrackingStartGateTests {
         precondition(gate.expire(stopped, stopRequested: true) == 4)
         guard case .ignore = gate.created() else { fatalError("Stop was already queued") }
 
-        for code in [12000, 12001, 12002, 12003, 21000] {
+        // Invalid create responses (22000) and the second ODA readiness check
+        // (10000/10001) can fail after the microphone has started.
+        for code in [10000, 10001, 12000, 12001, 12002, 12003, 21000, 22000] {
+            precondition(gate.failedCreation(code: code) == nil)
             let id = gate.begin(code)!
             precondition(gate.failedCreation(code: 23000) == nil)
             precondition(gate.failedCreation(code: code)?.pending == code)

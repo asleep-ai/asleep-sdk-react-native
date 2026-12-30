@@ -155,15 +155,20 @@ check for surviving tracking
 
 This example targets 2.1.1 or later. Supply the stored SDK user ID for the current account and environment. When Android reconnects, the bridge restores the matching saved configuration without a new join. If the owner is unknown, keep Stop available and defer configuration. On iOS, leave a surviving recording alone. **Do not apply the Android restore sequence to 2.1.0**: a fresh join can close the live session.
 
+Pass an app-owned `accountKey` that distinguishes accounts and environments, including users without a stored SDK ID. Changing it disables Start until the new initialization finishes.
+
 ```tsx
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Platform, Text, View } from "react-native";
 import { AsleepError, useAsleep } from "react-native-asleep";
 
-export function SleepTracker({ userId }: { userId?: string }) {
+export function SleepTracker({ accountKey, userId }: { accountKey: string; userId?: string }) {
   const asleep = useAsleep();
-  const hasBootstrapped = useRef(false);
-  const [isReady, setIsReady] = useState(false);
+  const owner = useMemo(() => ({ accountKey, userId }), [accountKey, userId]);
+  const current = useRef<typeof owner | null>(null);
+  const pending = useRef(Promise.resolve());
+  const [readyFor, setReadyFor] = useState<typeof owner | null>(null);
+  const isReady = readyFor === owner;
   const [bootstrapMessage, setBootstrapMessage] = useState<string | null>(null);
 
   const shouldStop =
@@ -172,31 +177,41 @@ export function SleepTracker({ userId }: { userId?: string }) {
   const [deferred, setDeferred] = useState(false);
   const [retry, setRetry] = useState(0);
 
-  useEffect(() => {
-    if (deferred && shouldStop) return;
-    if (hasBootstrapped.current) return;
-    hasBootstrapped.current = true;
+  useLayoutEffect(() => {
+    current.current = owner;
+    setBootstrapMessage(null);
+    return () => { current.current = null; };
+  }, [owner]);
 
+  const waitForClose = deferred && shouldStop;
+  useEffect(() => {
+    if (waitForClose || isReady) return;
+    let cancelled = false;
     async function bootstrap() {
+      if (cancelled || current.current !== owner) return;
       const { hasActiveSession } = await asleep.checkAndRestoreTracking();
-      if (hasActiveSession && (Platform.OS === "ios" || !userId)) {
-        hasBootstrapped.current = false;
+      if (cancelled || current.current !== owner) return;
+      if (hasActiveSession && (Platform.OS === "ios" || !owner.userId)) {
         setDeferred(true);
         return;
       }
-      await asleep.initAsleepConfig({ apiKey: "YOUR_API_KEY", userId });
+      await asleep.initAsleepConfig({ apiKey: "YOUR_API_KEY", userId: owner.userId });
+      if (cancelled || current.current !== owner) return;
       await asleep.checkBatteryOptimization();
-      setIsReady(true);
+      if (!cancelled && current.current === owner) setReadyFor(owner);
     }
 
-    void bootstrap().catch((cause: unknown) => {
-      setBootstrapMessage(cause instanceof Error ? cause.message : String(cause));
+    pending.current = pending.current.then(bootstrap).catch((cause: unknown) => {
+      if (!cancelled && current.current === owner) {
+        setBootstrapMessage(cause instanceof AsleepError ? cause.code : "Setup failed");
+      }
     });
+    return () => { cancelled = true; };
   }, [
-    deferred,
-    shouldStop,
+    waitForClose,
+    isReady,
     retry,
-    userId,
+    owner,
     asleep.checkAndRestoreTracking,
     asleep.initAsleepConfig,
     asleep.checkBatteryOptimization,
@@ -215,6 +230,7 @@ export function SleepTracker({ userId }: { userId?: string }) {
         return; // Check again after the user returns from Android settings.
       }
 
+      if (current.current !== owner || !isReady) return;
       await asleep.startTracking({
         android: {
           notification: {
@@ -246,7 +262,6 @@ export function SleepTracker({ userId }: { userId?: string }) {
           title="Retry setup"
           onPress={() => {
             setBootstrapMessage(null);
-            hasBootstrapped.current = false;
             setRetry((value) => value + 1);
           }}
         />
@@ -267,6 +282,10 @@ Call `requestRequiredPermissions()` from a user-driven interaction. `startTracki
 Persist any newly issued `userId` for the account. Await `initAsleepConfig()` rather than the join event because restoration can resolve without emitting it. If initialization was deferred, run it after close before starting again. A concurrent init rejects with `OPERATION_IN_PROGRESS`.
 
 `stopTracking()` now waits for the native close event. A terminal failure or a missing confirmation after 60 seconds rejects the call. Retain recovery information and check native state before retrying. `TRACKING_INACTIVE` means the recorder is gone without proof of a successful close. Allow an additional 60 seconds for a pending start and up to two seconds for a final liveness probe.
+
+On Android and iOS, a close failure (24xxx) ends recording but leaves `didClose` false. Keep the session ID and recovery data until closure is confirmed. After a rejected owner switch, report reads and session deletion are blocked until the correct owner is configured again.
+
+After stopping a restored recording, save its session ID under the verified owner before deferred initialization. If the SDK cannot verify the previous owner and environment, it clears the old session snapshot when initializing.
 
 The `recordingDead` category is another deliberate exception: `isTracking` is `false`, but the native session remains open, so the action must still call `stopTracking()` before starting a new session. Until the session closes, `error` keeps this value and `startTracking()` rejects with `INVALID_STATE`.
 
@@ -432,7 +451,7 @@ Use `code` for stable machine branching and `message` for display. Runtime track
 
 | Category | Meaning |
 |---|---|
-| `terminal` | Tracking has ended. Call `initAsleepConfig()` again before the next start |
+| `terminal` | Check `isTracking` and `didClose` before cleanup. Call `initAsleepConfig()` again before the next start |
 | `recordingDead` | Recording stopped but the native session remains open |
 | `recoveryRequired` | The iOS session is live and resumes when the app returns to the foreground |
 | `transient` | The native session survived the failure |

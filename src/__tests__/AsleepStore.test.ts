@@ -433,12 +433,14 @@ describe("action contracts", () => {
   });
 
   it("getReport throws REPORT_NOT_FOUND when native resolves no report", async () => {
+    resetState({ isUserConfigReady: true });
     mockModule.getReport.mockResolvedValueOnce(null);
     await expect(asleepActions.getReport("session-1")).rejects.toMatchObject({ code: "REPORT_NOT_FOUND" });
     expect(useAsleepStore.getState().error).toMatchObject({ code: "REPORT_NOT_FOUND" });
   });
 
   it("getAverageReport throws REPORT_NOT_FOUND when native resolves no report", async () => {
+    resetState({ isUserConfigReady: true });
     mockModule.getAverageReport.mockResolvedValueOnce(null);
     await expect(asleepActions.getAverageReport("2026-07-01", "2026-07-07")).rejects.toMatchObject({
       code: "REPORT_NOT_FOUND",
@@ -446,6 +448,7 @@ describe("action contracts", () => {
   });
 
   it("getReportList treats a null native payload as an empty list", async () => {
+    resetState({ isUserConfigReady: true });
     mockModule.getReportList.mockResolvedValueOnce(null);
     await expect(asleepActions.getReportList("2026-07-01", "2026-07-07")).resolves.toEqual([]);
   });
@@ -476,6 +479,7 @@ describe("action contracts", () => {
     ["deleteSession", () => asleepActions.deleteSession("session")],
     ["requestAnalysis", () => asleepActions.requestAnalysis()],
   ])("%s throws AsleepError rather than returning a sentinel", async (nativeName, call) => {
+    resetState({ isUserConfigReady: true });
     (mockModule as any)[nativeName].mockRejectedValueOnce(new Error("native failure"));
     await expect(call()).rejects.toBeInstanceOf(AsleepError);
   });
@@ -512,7 +516,7 @@ describe("action contracts", () => {
 
   it("query success does not clobber an error emitted during the await", async () => {
     const stale = new AsleepError("STALE", "stale");
-    resetState({ error: stale, trackingStatus: "tracking" });
+    resetState({ error: stale, trackingStatus: "tracking", isUserConfigReady: true });
     let resolveReport!: (report: unknown) => void;
     mockModule.getReport.mockReturnValueOnce(new Promise((resolve) => (resolveReport = resolve)));
     const promise = asleepActions.getReport("session");
@@ -528,6 +532,7 @@ describe("action contracts", () => {
   });
 
   it("never pairs console.error with thrown failures", async () => {
+    resetState({ isUserConfigReady: true });
     const spy = jest.spyOn(console, "error").mockImplementation(() => undefined);
     mockModule.getReport.mockRejectedValueOnce(new Error("failure"));
     await expect(asleepActions.getReport("session")).rejects.toBeInstanceOf(AsleepError);
@@ -1059,6 +1064,10 @@ describe("user config readiness", () => {
   });
 
   const userConfigCalls: Array<[string, () => Promise<unknown>]> = [
+    ["getReport", () => asleepActions.getReport("session")],
+    ["getReportList", () => asleepActions.getReportList("2026-01-01", "2026-01-02")],
+    ["getAverageReport", () => asleepActions.getAverageReport("2026-01-01", "2026-01-02")],
+    ["deleteSession", () => asleepActions.deleteSession("session")],
     ["saveUserMetadata", () => asleepActions.saveUserMetadata({ birthYear: 1990 })],
     ["fetchUserMetadata", () => asleepActions.fetchUserMetadata()],
     ["reanalyze", () => asleepActions.reanalyze("session-1")],
@@ -1072,6 +1081,8 @@ describe("user config readiness", () => {
   };
 
   const expectAllReachNative = async () => {
+    mockModule.getReport.mockResolvedValueOnce({ session: { id: "session" } });
+    mockModule.getAverageReport.mockResolvedValueOnce({});
     for (const [nativeName, call] of userConfigCalls) {
       await call();
       expect((mockModule as any)[nativeName]).toHaveBeenCalledTimes(1);
@@ -1360,13 +1371,15 @@ describe("official native contracts", () => {
     expect(useAsleepStore.getState().didClose).toBe(false);
   });
 
-  // android-begin-end-sleep-tracking: ERR_CLOSE_* "will automatically terminate,
-  // triggering the onFinish() callback".
-  it("Android close failure keeps its documented termination", () => {
+  it("Android ends local recording without claiming a successful close on 24500", async () => {
     setMockPlatform({ OS: "android", Version: 34 });
     resetState({ trackingStatus: "tracking", sessionId: "live" });
     mockEmitter.__emit("onTrackingFailed", { code: "TRACKING_FAILED", message: "close failed", sdkCode: 24500 });
-    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: true });
+    expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "idle", didClose: false, sessionId: "live" });
+    asleepActions.clearError();
+    mockModule.stopTracking.mockRejectedValueOnce({ code: "TRACKING_INACTIVE" });
+    await expect(asleepActions.stopTracking()).rejects.toMatchObject({ code: "TRACKING_INACTIVE" });
+    expect(useAsleepStore.getState().didClose).toBe(false);
   });
 
   // ios-sdk-v333: 11008 during tracking, "then the session is closed normally and didClose is called".
@@ -1512,6 +1525,7 @@ describe("official native contracts", () => {
     ["getAverageReport", () => asleepActions.getAverageReport("a", "b"), "AVERAGE_REPORT_ERROR", 34500],
     ["deleteSession", () => asleepActions.deleteSession("s"), "DELETE_ERROR", 26404],
   ] as const)("%s exposes the native SDK code", async (method, call, code, sdkCode) => {
+    resetState({ isUserConfigReady: true });
     mockModule[method].mockRejectedValueOnce(Object.assign(new Error("failed"), { code: `${code}:${sdkCode}` }));
     await expect(call()).rejects.toMatchObject({ code, sdkCode });
   });
@@ -1520,7 +1534,7 @@ describe("official native contracts", () => {
 describe("a stopped recorder whose session is still open", () => {
   const ready = { hasCheckedStatus: true, hasCheckedBatteryOptimization: true };
   const die = (code = "INTERRUPTION_RECOVERY_FAILED") => {
-    resetState({ ...ready, trackingStatus: "tracking", sessionId: "open" });
+    resetState({ ...ready, isUserConfigReady: true, trackingStatus: "tracking", sessionId: "open" });
     mockEmitter.__emit("onTrackingFailed", { code, sdkCode: code === "INTERRUPTION_RECOVERY_FAILED" ? 11007 : 11003 });
     return useAsleepStore.getState().error;
   };
@@ -1633,6 +1647,21 @@ describe("analysis of the current session only", () => {
     await asleepActions.startTracking();
     mockEmitter.__emit("onAnalysisResult", { id: "stale-a" });
     expect(useAsleepStore.getState()).toMatchObject({ analysisResult: null, sessionId: null });
+  });
+
+  it("publishes the second iOS session ID before start resolves even when the creation event is delayed", async () => {
+    resetState({
+      hasCheckedStatus: true,
+      hasCheckedBatteryOptimization: true,
+      sessionId: "first",
+      didClose: true,
+      analysisResult: { id: "first" },
+    });
+    mockModule.startTracking.mockResolvedValueOnce("second");
+    await expect(asleepActions.startTracking()).resolves.toBeUndefined();
+    expect(useAsleepStore.getState()).toMatchObject({ sessionId: "second", analysisResult: null });
+    mockEmitter.__emit("onTrackingCreated", { sessionId: "second" });
+    expect(useAsleepStore.getState().sessionId).toBe("second");
   });
 
   it("does not wait for a result requested before iOS created the session", async () => {
@@ -1753,4 +1782,216 @@ describe("a join that answers after its timeout", () => {
     mockEmitter.__emit("onUserJoined", { userId: "A" });
     expect(useAsleepStore.getState().error).toBe(error);
   });
+});
+
+describe("session isolation", () => {
+  it.each(["android", "ios"] as const)("invalidates the previous owner's snapshot on %s", async (os) => {
+    setMockPlatform({ OS: os, Version: os === "android" ? 34 : 17 });
+    resetState({ userId: "owner-a", trackingStatus: "tracking", sessionId: "session-a" });
+    mockEmitter.__emit("onAnalysisResult", { id: "session-a" });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "session-a" });
+    mockModule.initAsleepConfig.mockImplementationOnce(async () => {
+      mockEmitter.__emit("onUserJoined", { userId: "owner-b" });
+      expect(useAsleepStore.getState().sessionId).toBeNull();
+      return { userId: "owner-b" };
+    });
+    await asleepActions.initAsleepConfig({ apiKey: "test", userId: "owner-b" });
+    mockEmitter.__emit("onAnalysisResult", { id: "session-a" });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "session-a" });
+    expect(toPublicState(useAsleepStore.getState())).toMatchObject({
+      userId: "owner-b",
+      sessionId: null,
+      analysisResult: null,
+      didClose: false,
+    });
+  });
+
+  it("preserves same-owner data but discards it across environments", async () => {
+    const join = async (baseUrl: string) => {
+      mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "owner" });
+      await asleepActions.initAsleepConfig({ apiKey: "test", userId: "owner", baseUrl });
+    };
+    await join("https://test.example.com");
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "previous" });
+    await join("https://test.example.com");
+    expect(useAsleepStore.getState().sessionId).toBe("previous");
+    await join("https://live.example.com");
+    expect(useAsleepStore.getState().sessionId).toBeNull();
+  });
+
+  it("does not return a pending report across an owner switch", async () => {
+    resetState({ userId: "prior", isUserConfigReady: true });
+    let finish!: (report: unknown) => void;
+    mockModule.getReport.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const report = asleepActions.getReport("former");
+    mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "current" });
+    await asleepActions.initAsleepConfig({ apiKey: "key", userId: "current" });
+    finish({ session: { id: "former" } });
+    await expect(report).rejects.toMatchObject({ code: "INVALID_STATE" });
+    expect(useAsleepStore.getState().error).toBeNull();
+  });
+
+  it("does not publish a late analysis failure to another session", async () => {
+    setMockPlatform({ OS: "android", Version: 34 });
+    resetState({ trackingStatus: "tracking", sessionId: "A" });
+    let rejectA!: (e: Error) => void;
+    mockModule.requestAnalysis.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectA = reject;
+      }),
+    );
+    const a = asleepActions.requestAnalysis();
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "A" });
+    mockEmitter.__emit("onTrackingCreated", { sessionId: "B" });
+    await asleepActions.requestAnalysis();
+    rejectA(new Error("A failed"));
+    await expect(a).rejects.toMatchObject({ message: "A failed" });
+    expect(useAsleepStore.getState()).toMatchObject({ sessionId: "B", isAnalyzing: true, error: null });
+  });
+
+  it("keeps a storage failure during unrelated calls until close", async () => {
+    resetState({ trackingStatus: "tracking", sessionId: "storage" });
+    mockEmitter.__emit("onTrackingFailed", { code: "UNKNOWN_ERROR", sdkCode: 11008 });
+    await asleepActions.checkBatteryOptimization();
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "storage" });
+    expect(useAsleepStore.getState().error?.sdkCode).toBe(11008);
+  });
+
+  it("ignores late interruption and resume after close", () => {
+    resetState({ trackingStatus: "tracking", sessionId: "done" });
+    mockEmitter.__emit("onTrackingFailed", { code: "UNKNOWN_ERROR", sdkCode: 11008 });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "done" });
+    mockEmitter.__emit("onTrackingInterrupted", {});
+    mockEmitter.__emit("onTrackingResumed", {});
+    expect(useAsleepStore.getState()).toMatchObject({
+      trackingStatus: "idle",
+      didClose: true,
+      error: { sdkCode: 11008 },
+    });
+  });
+});
+
+it("does not return a delayed analysis payload after changing accounts", async () => {
+  setMockPlatform({ OS: "android", Version: 34 });
+  resetState({ userId: "A", sessionId: "previous", trackingStatus: "tracking" });
+  let finish!: (value: unknown) => void;
+  mockModule.requestAnalysis.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const pending = asleepActions.requestAnalysis();
+  mockEmitter.__emit("onTrackingClosed", { sessionId: "previous" });
+  mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "B" });
+  await asleepActions.initAsleepConfig({ apiKey: "key", userId: "B" });
+  finish({ id: "previous" });
+  await expect(pending).rejects.toMatchObject({ code: "INVALID_STATE" });
+  expect(useAsleepStore.getState()).toMatchObject({ userId: "B", analysisResult: null, error: null });
+});
+
+it("does not log user IDs, session IDs or detailed analysis payloads", () => {
+  const log = jest.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    resetState({ showDebugLog: true });
+    mockEmitter.__emit("onUserJoined", { userId: "private-user" });
+    mockEmitter.__emit("onTrackingCreated", { sessionId: "private-session" });
+    mockEmitter.__emit("onAnalysisResult", { id: "private-session", data: "private-payload" });
+    mockEmitter.__emit("onTrackingClosed", { sessionId: "private-session" });
+    expect(log).toHaveBeenCalledTimes(4);
+    expect(JSON.stringify(log.mock.calls)).not.toContain("private-");
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it("refuses configuration without invalidating an ongoing restore", async () => {
+  setMockPlatform({ OS: "android", Version: 34 });
+  mockModule.isSleepTrackingAlive.mockResolvedValueOnce(true);
+  mockModule.connectSleepTracking.mockResolvedValueOnce(true);
+  const restore = asleepActions.checkAndRestoreTracking();
+  await expect(asleepActions.initAsleepConfig({ apiKey: "key" })).rejects.toMatchObject({
+    code: "OPERATION_IN_PROGRESS",
+  });
+  await expect(restore).resolves.toEqual({ hasActiveSession: true });
+  expect(mockModule.initAsleepConfig).not.toHaveBeenCalled();
+  expect(useAsleepStore.getState().trackingStatus).toBe("tracking");
+});
+
+it("keeps a closed session after setup and a confirmed same-user join without a supplied ID", async () => {
+  mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "A" }).mockResolvedValueOnce({ userId: "A" });
+  await asleepActions.initAsleepConfig({ apiKey: "key", userId: "A" });
+  mockEmitter.__emit("onTrackingClosed", { sessionId: "saved" });
+  await asleepActions.setup({ apiKey: "key" });
+  await asleepActions.initAsleepConfig({ apiKey: "key" });
+  expect(useAsleepStore.getState()).toMatchObject({ sessionId: "saved", didClose: true });
+});
+
+it("preserves a confirmed deletion through same-owner reinitialization", async () => {
+  mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "A" }).mockResolvedValueOnce({ userId: "A" });
+  await asleepActions.initAsleepConfig({ apiKey: "key", userId: "A" });
+  let finish!: () => void;
+  mockModule.deleteSession.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const deletion = asleepActions.deleteSession("deleted");
+  await asleepActions.initAsleepConfig({ apiKey: "key", userId: "A" });
+  finish();
+  await expect(deletion).resolves.toBeUndefined();
+});
+
+it("honors late Android setup completion after a stalled model download", async () => {
+  setMockPlatform({ OS: "android", Version: 34 });
+  mockModule.setup.mockRejectedValueOnce({ code: "SETUP_FAILED", message: "timed out" });
+  await expect(asleepActions.setup({ apiKey: "key", enableODA: true })).rejects.toMatchObject({ code: "SETUP_FAILED" });
+  mockEmitter.__emit("onSetupDidComplete", undefined);
+  expect(useAsleepStore.getState()).toMatchObject({ setupStatus: "complete", isODAEnabled: true, error: null });
+});
+
+it("keeps a completed write while the same owner is reinitializing", async () => {
+  mockModule.initAsleepConfig.mockResolvedValueOnce({ userId: "A" });
+  await asleepActions.initAsleepConfig({ apiKey: "key", userId: "A" });
+  let finish!: () => void;
+  mockModule.deleteSession.mockReturnValueOnce(
+    new Promise<void>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const deletion = asleepActions.deleteSession("deleted");
+  let join!: (owner: { userId: string }) => void;
+  mockModule.initAsleepConfig.mockReturnValueOnce(
+    new Promise((resolve) => {
+      join = resolve;
+    }),
+  );
+  const pending = asleepActions.initAsleepConfig({ apiKey: "key", userId: "A" });
+  finish();
+  try {
+    await expect(deletion).resolves.toBeUndefined();
+  } finally {
+    join({ userId: "A" });
+    await pending;
+  }
+});
+
+it("clears the busy state if analysis fails after an unconfirmed stop", async () => {
+  setMockPlatform({ OS: "android", Version: 34 });
+  resetState({ trackingStatus: "tracking", sessionId: "continuing" });
+  let fail!: (error: Error) => void;
+  mockModule.requestAnalysis.mockReturnValueOnce(
+    new Promise((_, reject) => {
+      fail = reject;
+    }),
+  );
+  const analysis = asleepActions.requestAnalysis();
+  mockModule.stopTracking.mockRejectedValueOnce(new Error("still recording"));
+  await expect(asleepActions.stopTracking()).rejects.toMatchObject({ code: "STOP_TRACKING_FAILED" });
+  fail(new Error("analysis"));
+  await expect(analysis).rejects.toBeInstanceOf(AsleepError);
+  expect(useAsleepStore.getState()).toMatchObject({ trackingStatus: "tracking", isAnalyzing: false });
 });
