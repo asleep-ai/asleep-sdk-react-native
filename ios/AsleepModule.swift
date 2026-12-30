@@ -698,7 +698,9 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
     }
 
     func didFail(error: Asleep.AsleepError) {
-        sendEvent("onDebugLog", ["message": "Tracking failed: \(error)"])
+        let code = error.errorCode.code
+        let fallbackMessage = "Tracking failed (SDK code \(code))"
+        sendEvent("onDebugLog", ["message": fallbackMessage])
 
         var errorInfo: [String: Any] = ["error": error.localizedDescription]
 
@@ -727,6 +729,7 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
             errorInfo["message"] = "Recording could not resume in background. The SDK resumes by itself when the app returns to the foreground; ask the user to open the app."
         default:
             errorInfo["code"] = "UNKNOWN_ERROR"
+            errorInfo["message"] = fallbackMessage
             errorInfo["caseName"] = String(describing: error)
         }
         // (error as NSError).code is the Swift enum declaration ordinal, not the
@@ -736,11 +739,10 @@ private final class TrackingBridge: AsleepSleepTrackingManagerDelegate {
         // Documented numeric code (10000-34999) via the SDK's errorCode computed
         // property — the v3.2.0+ recommended API (Asleep.Interface.swift). This is
         // what JS uses to classify errors, including cases in the default: arm.
-        errorInfo["sdkCode"] = error.errorCode.code
+        errorInfo["sdkCode"] = code
 
         sendEvent("onTrackingFailed", errorInfo)
         // Late upload or analysis errors do not reject a new start.
-        let code = error.errorCode.code
         if let failed = trackingStart.failedCreation(code: code) {
             failed.pending.reject(sdkRejection("START_TRACKING_FAILED", sdkCode: code, message: sdkMessage(error)))
             cleanUpFailedCreation(failed.id, manager: currentManager)

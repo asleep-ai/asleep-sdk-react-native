@@ -806,7 +806,7 @@ class AsleepModule : Module() {
         AsyncFunction("requestAnalysis") { promise: Promise ->
             CoroutineScope(Dispatchers.Main).launch {
                 try {
-                    if (_asleepConfig == null) {
+                    if (!canRequestAnalysis(isTracking, hasConfig = _asleepConfig != null)) {
                         promise.reject("UNINITIALIZED_CONFIG", "AsleepConfig is not initialized", null)
                         return@launch
                     }

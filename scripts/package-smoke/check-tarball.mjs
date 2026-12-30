@@ -29,9 +29,10 @@ const required = [
   "android/build.gradle",
   "android/src/main/AndroidManifest.xml",
   "android/src/main/java/ai/asleep/reactnative/AsleepModule.kt",
+  "android/src/main/java/ai/asleep/reactnative/AnalysisRequest.kt",
   "LICENSE.md",
 ];
-const forbidden = [/^src\/.*__tests__\//, /^example\//, /^node_modules\//, /^\.github\//, /^scripts\//];
+const forbidden = [/^android\/src\/test\//, /^src\/.*__tests__\//, /^example\//, /^node_modules\//, /^\.github\//, /^scripts\//];
 
 const errors = [];
 for (const path of required) {
