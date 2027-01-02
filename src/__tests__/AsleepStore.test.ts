@@ -778,6 +778,66 @@ describe("tracking transitions", () => {
     expect(useAsleepStore.getState()).toMatchObject({ didClose: true, sessionId: "new" });
   });
 
+  describe.each(["ios", "android"] as const)("%s overlapping restore errors", (OS) => {
+    beforeEach(() => {
+      setMockPlatform({ OS, Version: 34 });
+      resetState({ hasCheckedStatus: true, hasCheckedBatteryOptimization: true });
+    });
+
+    it("keeps a failed start error after rejecting an overlapping restore", async () => {
+      let rejectStart!: (error: AsleepError) => void;
+      let markStarted!: () => void;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      mockModule.startTracking.mockImplementationOnce(() => {
+        markStarted();
+        return new Promise<void>((_, reject) => {
+          rejectStart = reject;
+        });
+      });
+      const start = asleepActions.startTracking();
+      await started;
+      await expect(asleepActions.checkAndRestoreTracking()).rejects.toMatchObject({ code: "OPERATION_IN_PROGRESS" });
+      const failure = new AsleepError("START_TRACKING_FAILED", "Native start failed.");
+      rejectStart(failure);
+      await expect(start).rejects.toBe(failure);
+      expect(useAsleepStore.getState().error).toBe(failure);
+    });
+
+    it("does not leave an overlapping restore error after the first restore succeeds", async () => {
+      let completeProbe!: (alive: boolean) => void;
+      mockModule.isSleepTrackingAlive.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          completeProbe = resolve;
+        }),
+      );
+      const restore = asleepActions.checkAndRestoreTracking();
+      await expect(asleepActions.checkAndRestoreTracking()).rejects.toMatchObject({ code: "OPERATION_IN_PROGRESS" });
+      completeProbe(false);
+      await expect(restore).resolves.toEqual({ hasActiveSession: false });
+      expect(useAsleepStore.getState().error).toBeNull();
+      expect(mockModule.isSleepTrackingAlive).toHaveBeenCalledTimes(1);
+    });
+
+    it("preserves a classified event error when another restore is rejected", async () => {
+      let completeProbe!: (alive: boolean) => void;
+      mockModule.isSleepTrackingAlive.mockReturnValueOnce(
+        new Promise<boolean>((resolve) => {
+          completeProbe = resolve;
+        }),
+      );
+      const restore = asleepActions.checkAndRestoreTracking();
+      mockEmitter.__emit("onTrackingFailed", { code: "TRACKING_FAILED", sdkCode: 23000 });
+      const failure = useAsleepStore.getState().error;
+      expect(failure).toMatchObject({ code: "TRACKING_FAILED", sdkCode: 23000, category: "transient" });
+      await expect(asleepActions.checkAndRestoreTracking()).rejects.toMatchObject({ code: "OPERATION_IN_PROGRESS" });
+      completeProbe(false);
+      await expect(restore).resolves.toEqual({ hasActiveSession: false });
+      expect(useAsleepStore.getState().error).toBe(failure);
+    });
+  });
+
   it("preserves a classified event when stop later rejects TRACKING_INACTIVE", async () => {
     resetState({ trackingStatus: "tracking", sessionId: "live", isAnalyzing: true });
     let rejectStop!: (error: Error) => void;

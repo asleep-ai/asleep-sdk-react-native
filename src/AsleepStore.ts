@@ -650,7 +650,7 @@ export const asleepActions: AsleepActions = {
 
   checkAndRestoreTracking: async () => {
     if (pendingStart || stopping || restoring || joining) {
-      return storeAndThrow(new AsleepError("OPERATION_IN_PROGRESS", "Tracking transition is already pending."));
+      throw new AsleepError("OPERATION_IN_PROGRESS", "Tracking transition is already pending.");
     }
     const probe = { cancelled: false };
     restoring = probe;
